@@ -32,6 +32,11 @@ func TestStagingConfigurationRequiresPrivateModeAndDistinctSecrets(t *testing.T)
 	require.NoError(t, err)
 	require.Nil(t, cfg) // existing local/backend mode
 
+	// The dedicated staging binary must never fall back to local/backend mode.
+	cfg, err = loadStagingBundleForArtifact(stagingMode)
+	require.ErrorContains(t, err, "staging artifact requires private staging configuration")
+	require.Nil(t, cfg)
+
 	t.Setenv("SPA_DIST_DIR", stagingFiles(t))
 	_, err = loadStagingBundle()
 	require.Error(t, err)
