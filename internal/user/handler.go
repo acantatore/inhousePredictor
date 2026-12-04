@@ -12,10 +12,11 @@ import (
 type Handler struct {
 	svc       *Service
 	jwtSecret string
+	secureCookie bool
 }
 
-func NewHandler(svc *Service, jwtSecret string) *Handler {
-	return &Handler{svc: svc, jwtSecret: jwtSecret}
+func NewHandler(svc *Service, jwtSecret string, secureCookie ...bool) *Handler {
+	return &Handler{svc: svc, jwtSecret: jwtSecret, secureCookie: len(secureCookie) > 0 && secureCookie[0]}
 }
 
 func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +61,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.NewError(http.StatusInternalServerError, httpx.CodeInternal, "Internal server error.", err))
 		return
 	}
-	auth.SetTokenCookie(w, token, claims.ExpiresAt.Time)
+	auth.SetTokenCookie(w, token, claims.ExpiresAt.Time, h.secureCookie)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
 }
 
