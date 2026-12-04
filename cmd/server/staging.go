@@ -22,6 +22,9 @@ const (
 	gateTTL = 8 * time.Hour
 )
 
+// Set only when linking Dockerfile.staging; ordinary local/backend builds leave it empty.
+var artifactMode string
+
 type stagingBundle struct {
 	files fs.FS
 	username string
@@ -31,9 +34,16 @@ type stagingBundle struct {
 }
 
 func loadStagingBundle() (*stagingBundle, error) {
+	return loadStagingBundleForArtifact(artifactMode)
+}
+
+func loadStagingBundleForArtifact(buildMode string) (*stagingBundle, error) {
 	dir := os.Getenv("SPA_DIST_DIR")
 	mode := os.Getenv("STAGING_DEMO")
 	if dir == "" && mode == "" {
+		if buildMode == stagingMode {
+			return nil, errors.New("staging artifact requires private staging configuration")
+		}
 		return nil, nil
 	}
 	if mode != stagingMode || dir == "" {
