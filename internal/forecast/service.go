@@ -204,9 +204,6 @@ func (s *Service) ResolveQuestion(ctx context.Context, questionID, resolverID uu
 	if err := s.marketRepo.SyncShadowLifecycle(ctx, questionID, mapQuestionStatus(q.Status), marketOutcome, q.EvidenceURL, q.ClosesAt, q.ResolvesAt, q.ResolvedAt); err != nil {
 		return nil, err
 	}
-	if err := s.repo.CreateScores(ctx, questionID, outcome, q.ClosesAt, q.CreatedAt); err != nil {
-		return nil, err
-	}
 	contributors, _ := s.repo.getContributors(ctx, questionID)
 	for _, c := range contributors {
 		_ = s.repo.EnqueueJob(ctx, "resolution_notification", map[string]any{"forecast_question_id": questionID, "user_id": c.UserID, "outcome": outcome}, time.Now(), fmt.Sprintf("resolution:%s:%s", questionID, c.UserID))
