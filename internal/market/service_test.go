@@ -50,3 +50,20 @@ func TestResolveValidatesEvidenceURL(t *testing.T) {
 	err := svc.Resolve(context.Background(), ResolveRequest{MarketID: uuid.New(), ResolverID: uuid.New(), Outcome: OutcomeYes, EvidenceURL: "not-a-url"})
 	require.Error(t, err)
 }
+
+func TestAllocateInitialOptionsConservesLiquidity(t *testing.T) {
+	labels := []string{"Option A", "Option B", "Option C"}
+	options := allocateInitialOptions(labels, 101)
+	require.Len(t, options, len(labels))
+	var total int64
+	for i, option := range options {
+		require.Equal(t, labels[i], option.Label)
+		require.Equal(t, i, option.SortOrder)
+		require.Positive(t, option.Collateral)
+		total += option.Collateral
+	}
+	require.Equal(t, int64(101), total)
+	require.Equal(t, int64(34), options[0].Collateral)
+	require.Equal(t, int64(34), options[1].Collateral)
+	require.Equal(t, int64(33), options[2].Collateral)
+}

@@ -19,7 +19,6 @@ const defaultRationaleThreshold = 10
 
 type marketCreator interface {
 	CreateShadow(ctx context.Context, m *market.Market, p *market.Pool) error
-	SyncShadowLifecycle(ctx context.Context, forecastQuestionID uuid.UUID, status market.Status, outcome *market.Outcome, evidenceURL *string, closesAt, resolvesAt time.Time, resolvedAt *time.Time) error
 }
 
 type Service struct {
@@ -190,28 +189,11 @@ func (s *Service) ResolveQuestion(ctx context.Context, questionID, resolverID uu
 	if err != nil {
 		return nil, err
 	}
-	var marketOutcome *market.Outcome
-	if outcome == OutcomeDelivered {
-		o := market.OutcomeYes
-		marketOutcome = &o
-	} else if outcome == OutcomeNotDelivered {
-		o := market.OutcomeNo
-		marketOutcome = &o
-	} else {
-		o := market.OutcomeCancelled
-		marketOutcome = &o
-	}
-	if err := s.marketRepo.SyncShadowLifecycle(ctx, questionID, mapQuestionStatus(q.Status), marketOutcome, q.EvidenceURL, q.ClosesAt, q.ResolvesAt, q.ResolvedAt); err != nil {
-		return nil, err
-	}
-	if err := s.repo.CreateScores(ctx, questionID, outcome, q.ClosesAt, q.CreatedAt); err != nil {
-		return nil, err
-	}
 	contributors, _ := s.repo.getContributors(ctx, questionID)
 	for _, c := range contributors {
 		_ = s.repo.EnqueueJob(ctx, "resolution_notification", map[string]any{"forecast_question_id": questionID, "user_id": c.UserID, "outcome": outcome}, time.Now(), fmt.Sprintf("resolution:%s:%s", questionID, c.UserID))
 	}
-	return s.repo.GetQuestion(ctx, questionID)
+	return q, nil
 }
 
 func (s *Service) ProgramRiskView(ctx context.Context, program string) (*ProgramRiskView, error) {
@@ -316,15 +298,3 @@ func stringsTrim(value string) string {
 	return strings.TrimSpace(value)
 }
 
-func mapQuestionStatus(status QuestionStatus) market.Status {
-	switch status {
-	case QuestionStatusClosed:
-		return market.StatusClosed
-	case QuestionStatusResolved:
-		return market.StatusResolved
-	case QuestionStatusCancelled:
-		return market.StatusCancelled
-	default:
-		return market.StatusOpen
-	}
-}

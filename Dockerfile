@@ -9,5 +9,7 @@ FROM alpine:3.19
 RUN apk --no-cache add ca-certificates
 WORKDIR /app
 COPY --from=builder /app/server .
+# The current migration runner resolves files relative to its build source path (/app).
+COPY --from=builder /app/migrations ./migrations
 EXPOSE 8080
 CMD ["./server"]

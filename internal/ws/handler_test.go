@@ -90,6 +90,18 @@ func TestWebsocketHandlerAcceptsAuthenticatedConnectionAndBroadcasts(t *testing.
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
 	require.NoError(t, err)
 	defer conn.Close()
+	// The HTTP upgrade completes before the hub consumes the buffered subscription.
+	// Wait for the subscription itself; otherwise a broadcast may race ahead of it.
+	require.Eventually(t, func() bool {
+		hub.mu.RLock()
+		defer hub.mu.RUnlock()
+		for c := range hub.clients {
+			if c.marketID == "market-1" {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond, "client subscription should be registered")
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
 
 	hub.Broadcast(Message{Type: MsgPriceUpdate, MarketID: "market-1", Payload: PriceUpdatePayload{YesPrice: 0.7, NoPrice: 0.3}})

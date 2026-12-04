@@ -21,6 +21,9 @@ type Claims struct {
 }
 
 func NewToken(userID uuid.UUID, isAdmin bool, secret string) (string, error) {
+	if userID == uuid.Nil || strings.TrimSpace(secret) == "" {
+		return "", ErrInvalidToken
+	}
 	claims := Claims{
 		UserID:  userID,
 		IsAdmin: isAdmin,
@@ -34,17 +37,17 @@ func NewToken(userID uuid.UUID, isAdmin bool, secret string) (string, error) {
 }
 
 func ParseToken(tokenStr, secret string) (*Claims, error) {
+	if strings.TrimSpace(secret) == "" {
+		return nil, ErrInvalidToken
+	}
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, ErrInvalidToken
-		}
 		return []byte(secret), nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
 	if err != nil || !token.Valid {
 		return nil, ErrInvalidToken
 	}
 	claims, ok := token.Claims.(*Claims)
-	if !ok {
+	if !ok || claims.UserID == uuid.Nil {
 		return nil, ErrInvalidToken
 	}
 	return claims, nil

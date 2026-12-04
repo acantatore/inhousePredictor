@@ -86,6 +86,17 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Start settlement only after initialization succeeds, and stop it before
+	// the database pool is closed during graceful shutdown.
+	settlementCtx, stopSettlement := context.WithCancel(ctx)
+	defer stopSettlement()
+	settlementWorker := market.NewSettlementWorker(payoutSvc, logger, time.Minute)
+	settlementDone := make(chan struct{})
+	go func() {
+		defer close(settlementDone)
+		settlementWorker.Run(settlementCtx)
+	}()
+
 	server := &http.Server{Addr: addr, Handler: r}
 	go func() {
 		logger.Info("server listening", "addr", addr)
@@ -98,6 +109,7 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
+	stopSettlement()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -106,6 +118,12 @@ func main() {
 		os.Exit(1)
 	}
 	hub.Shutdown()
+	select {
+	case <-settlementDone:
+	case <-shutdownCtx.Done():
+		logger.Error("settlement worker shutdown timed out", "error", shutdownCtx.Err())
+		os.Exit(1)
+	}
 }
 
 func registerRoutes(r chi.Router, jwtSecret string, hub *ws.Hub, userHandler *user.Handler, marketHandler *market.Handler, tradeHandler *trade.Handler, forecastHandler *forecast.Handler) {
