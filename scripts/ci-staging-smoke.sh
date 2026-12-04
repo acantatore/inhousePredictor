@@ -34,6 +34,13 @@ for _ in {1..60}; do
 done
 [[ "$ready" == true ]] || { echo "Private staging did not start." >&2; exit 1; }
 
+# The dedicated image must refuse to start if both runtime markers are unset.
+set +e
+refusal="$(timeout 15s "${compose[@]}" run --rm --no-deps -e SPA_DIST_DIR= -e STAGING_DEMO= api 2>&1)"
+refusal_status=$?
+set -e
+[[ "$refusal_status" == 1 && "$refusal" == *"staging artifact requires private staging configuration"* ]]
+
 # Every delivered surface is private before the independent gate login.
 [[ "$(status "$origin/markets")" == 401 ]]
 [[ "$(status "$origin/api/me")" == 401 ]]
