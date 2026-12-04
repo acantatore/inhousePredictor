@@ -62,6 +62,31 @@ func (r *Repository) Create(ctx context.Context, m *Market, p *Pool) error {
 		return httpx.NewError(409, httpx.CodeInsufficientBalance, "You do not have enough points to create this market.", nil)
 	}
 
+	// Options and the initial probability snapshot are part of the market.
+	// A failed write must roll back the creator's debit and market/pool inserts.
+	if len(m.Options) > 0 {
+		points := make(map[string]int64, len(m.Options))
+		for i := range m.Options {
+			option := &m.Options[i]
+			option.MarketID = m.ID
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO market_options (market_id, label, sort_order, collateral, is_winner)
+				VALUES ($1,$2,$3,$4,$5)
+				RETURNING id
+			`, m.ID, option.Label, option.SortOrder, option.Collateral, option.IsWinner).Scan(&option.ID); err != nil {
+				return fmt.Errorf("insert initial option: %w", err)
+			}
+			points[option.Label] = option.Collateral
+		}
+		raw, err := json.Marshal(points)
+		if err != nil {
+			return fmt.Errorf("marshal initial probability snapshot: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO market_probability_snapshots (market_id, points) VALUES ($1, $2)`, m.ID, raw); err != nil {
+			return fmt.Errorf("insert initial probability snapshot: %w", err)
+		}
+	}
+
 	return tx.Commit(ctx)
 }
 
