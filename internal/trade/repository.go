@@ -564,7 +564,7 @@ func (r *Repository) GetMarketTrades(ctx context.Context, marketID uuid.UUID, li
 	return out, rows.Err()
 }
 
-// Payout distributes total market collateral to winning share holders or refunds on cancellation.
+// Payout atomically distributes conserved collateral to winning holders or refunds.
 func (r *Repository) Payout(ctx context.Context, marketID uuid.UUID, outcome string) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -572,89 +572,86 @@ func (r *Repository) Payout(ctx context.Context, marketID uuid.UUID, outcome str
 	}
 	defer tx.Rollback(ctx)
 
-	var totalCollateral int64
-	var payoutAt any
-	if err := tx.QueryRow(ctx,
-		`SELECT p.total_collateral, m.payout_at FROM pools p JOIN markets m ON m.id = p.market_id WHERE p.market_id = $1 FOR UPDATE`, marketID,
-	).Scan(&totalCollateral, &payoutAt); err != nil {
+	var totalCollateral, initialLiquidity int64
+	var creatorID uuid.UUID
+	var payoutAt *time.Time
+	var persistedOutcome *string
+	var eligible bool
+	if err := tx.QueryRow(ctx, `
+		SELECT p.total_collateral, m.initial_liquidity, m.creator_id,
+		       m.payout_at, m.outcome::text,
+		       COALESCE(NOT m.is_shadow AND (
+		           (m.status = 'resolved' AND m.dispute_deadline <= NOW())
+		           OR (m.status = 'cancelled' AND m.outcome = 'cancelled')
+		       ), false)
+		FROM pools p JOIN markets m ON m.id = p.market_id
+		WHERE p.market_id = $1
+		FOR UPDATE OF m, p
+	`, marketID).Scan(&totalCollateral, &initialLiquidity, &creatorID, &payoutAt, &persistedOutcome, &eligible); err != nil {
+		return fmt.Errorf("lock market for payout: %w", err)
+	}
+	// Re-check after acquiring the lock. Prior payout and stale discovery
+	// are benign no-ops; ambiguous accounting is not.
+	if payoutAt != nil || !eligible || persistedOutcome == nil || *persistedOutcome != outcome {
+		return tx.Commit(ctx)
+	}
+
+	var binaryTrades, optionTrades, binaryPositions, optionPositions bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM trades WHERE market_id = $1),
+		       EXISTS (SELECT 1 FROM option_trades WHERE market_id = $1),
+		       EXISTS (SELECT 1 FROM positions WHERE market_id = $1),
+		       EXISTS (SELECT 1 FROM option_positions op JOIN market_options mo ON mo.id = op.market_option_id WHERE mo.market_id = $1)
+	`, marketID).Scan(&binaryTrades, &optionTrades, &binaryPositions, &optionPositions); err != nil {
+		return fmt.Errorf("determine settlement ledger: %w", err)
+	}
+	if (binaryTrades || binaryPositions) && (optionTrades || optionPositions) {
+		return fmt.Errorf("settlement blocked: mixed binary and option ledgers require reconciliation")
+	}
+	if (binaryPositions && !binaryTrades) || (optionPositions && !optionTrades) {
+		return fmt.Errorf("settlement blocked: positions without matching ledger")
+	}
+
+	// Each ledger contains the initial liquidity once. For an option market,
+	// use its actual option collateral rather than the untouched legacy pool.
+	// Signed trade costs include buy debits and sell credits.
+	table := "trades"
+	if optionTrades {
+		table = "option_trades"
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(collateral), 0)::BIGINT FROM market_options WHERE market_id = $1`, marketID).Scan(&totalCollateral); err != nil {
+			return fmt.Errorf("read option collateral: %w", err)
+		}
+	}
+	var expectedCollateral int64
+	if err := tx.QueryRow(ctx, fmt.Sprintf(`
+		SELECT ($2::numeric + COALESCE(SUM(cost), 0))::BIGINT
+		FROM %s WHERE market_id = $1
+	`, table), marketID, initialLiquidity).Scan(&expectedCollateral); err != nil {
+		return fmt.Errorf("reconcile settlement collateral: %w", err)
+	}
+	if totalCollateral < 0 || totalCollateral != expectedCollateral {
+		return fmt.Errorf("settlement blocked: collateral does not match net contributions")
+	}
+
+	var awards map[uuid.UUID]int64
+	if outcome == "cancelled" {
+		awards, err = readSettlementRefunds(ctx, tx, marketID, initialLiquidity, creatorID, optionTrades, totalCollateral)
+	} else {
+		holdings, readErr := readWinningHoldings(ctx, tx, marketID, outcome, optionTrades)
+		if readErr != nil {
+			return readErr
+		}
+		awards, err = allocateSettlement(totalCollateral, holdings)
+	}
+	if err != nil {
 		return err
 	}
-	if payoutAt != nil {
-		return tx.Commit(ctx)
-	}
-
-	if outcome == "cancelled" {
-		if _, err := tx.Exec(ctx, `
-			UPDATE users u
-			SET balance = balance + refunds.amount
-			FROM (
-				SELECT user_id, SUM(cost)::BIGINT AS amount
-				FROM trades
-				WHERE market_id = $1
-				GROUP BY user_id
-				UNION ALL
-				SELECT creator_id AS user_id, initial_liquidity AS amount
-				FROM markets WHERE id = $1
-			) refunds
-			WHERE u.id = refunds.user_id
-		`, marketID); err != nil {
-			return fmt.Errorf("refund cancelled market: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `UPDATE markets SET payout_at = NOW() WHERE id = $1 AND payout_at IS NULL`, marketID); err != nil {
-			return fmt.Errorf("mark cancelled payout complete: %w", err)
-		}
-		return tx.Commit(ctx)
-	}
-
-	var winnerOptionID *uuid.UUID
-	if err := tx.QueryRow(ctx, `SELECT id FROM market_options WHERE market_id = $1 AND is_winner = true`, marketID).Scan(&winnerOptionID); err == nil && winnerOptionID != nil {
-		var totalWinning float64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(shares), 0) FROM option_positions WHERE market_option_id = $1`, *winnerOptionID).Scan(&totalWinning); err != nil {
-			return fmt.Errorf("winner option total: %w", err)
-		}
-		if totalWinning == 0 {
-			return tx.Commit(ctx)
-		}
-		payoutPerShare := float64(totalCollateral) / totalWinning
-		if _, err := tx.Exec(ctx, `
-			UPDATE users u SET balance = balance + FLOOR(op.shares * $1)::BIGINT
-			FROM option_positions op
-			WHERE op.market_option_id = $2 AND op.user_id = u.id AND op.shares > 0
-		`, payoutPerShare, *winnerOptionID); err != nil {
-			return fmt.Errorf("option payout: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `UPDATE markets SET payout_at = NOW() WHERE id = $1 AND payout_at IS NULL`, marketID); err != nil {
-			return fmt.Errorf("mark payout complete: %w", err)
-		}
-		return tx.Commit(ctx)
-	}
-	col := "yes_shares"
-	if outcome == string(SideNo) {
-		col = "no_shares"
-	}
-
-	var totalWinning float64
-	if err := tx.QueryRow(ctx, fmt.Sprintf(
-		`SELECT COALESCE(SUM(%s), 0) FROM positions WHERE market_id = $1`, col,
-	), marketID).Scan(&totalWinning); err != nil || totalWinning == 0 {
-		return tx.Commit(ctx) // no winners
-	}
-
-	payoutPerShare := float64(totalCollateral) / totalWinning
-
-	_, err = tx.Exec(ctx, fmt.Sprintf(`
-		UPDATE users u
-		SET balance = balance + FLOOR(p.%s * $1)::BIGINT
-		FROM positions p
-		WHERE p.market_id = $2 AND p.user_id = u.id AND p.%s > 0
-	`, col, col), payoutPerShare, marketID)
-	if err != nil {
-		return fmt.Errorf("payout: %w", err)
+	if err := applySettlementAwards(ctx, tx, awards); err != nil {
+		return fmt.Errorf("apply settlement awards: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE markets SET payout_at = NOW() WHERE id = $1 AND payout_at IS NULL`, marketID); err != nil {
 		return fmt.Errorf("mark payout complete: %w", err)
 	}
-
 	return tx.Commit(ctx)
 }
 
@@ -662,10 +659,11 @@ func (r *Repository) ReadyForPayout(ctx context.Context) ([]uuid.UUID, []string,
 	rows, err := r.db.Query(ctx, `
 		SELECT id, outcome::text
 		FROM markets
-		WHERE status = 'resolved'
+		WHERE is_shadow = false
+		  AND outcome IS NOT NULL
 		  AND payout_at IS NULL
-		  AND dispute_deadline IS NOT NULL
-		  AND dispute_deadline <= NOW()
+		  AND ((status = 'resolved' AND dispute_deadline <= NOW())
+		       OR (status = 'cancelled' AND outcome = 'cancelled'))
 		ORDER BY resolved_at ASC
 	`)
 	if err != nil {
