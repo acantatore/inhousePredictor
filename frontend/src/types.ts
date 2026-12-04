@@ -147,6 +147,8 @@ export interface ForecastScoreRecord {
   probability_bps: number;
   outcome_value: number;
   brier_score: number;
+  neutral_baseline_brier?: number;
+  skill_vs_neutral?: number;
   coverage_score: number;
   revision_count: number;
   created_at: string;

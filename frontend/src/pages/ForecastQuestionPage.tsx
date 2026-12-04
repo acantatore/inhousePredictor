@@ -238,6 +238,8 @@ export function ForecastQuestionPage() {
               </div>
               <div className="stack-sm align-end">
                 <strong>Brier {score.brier_score.toFixed(3)}</strong>
+                {typeof score.neutral_baseline_brier === 'number' ? <small>Neutral baseline {score.neutral_baseline_brier.toFixed(3)}</small> : null}
+                {typeof score.skill_vs_neutral === 'number' ? <small>Skill vs neutral {(score.skill_vs_neutral * 100).toFixed(0)}%</small> : null}
                 <small>Coverage {(score.coverage_score * 100).toFixed(0)}%</small>
               </div>
             </div>
