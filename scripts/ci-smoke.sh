@@ -8,7 +8,7 @@ if [[ "${CI:-}" != true ]]; then
   exit 2
 fi
 project="inhousesmoke-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
-compose=(docker compose --project-name "$project")
+compose=(docker compose --file scripts/compose.ci.yml --project-name "$project")
 backup="$(mktemp)"
 cleanup() {
   local status=$?
