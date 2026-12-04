@@ -99,11 +99,6 @@ func (s *Service) Create(ctx context.Context, p CreateParams) (*Market, error) {
 }
 
 func (s *Service) Get(ctx context.Context, id uuid.UUID) (*Market, error) {
-	if s.payoutSvc != nil {
-		if err := s.payoutSvc.FinalizeEligiblePayouts(ctx); err != nil {
-			return nil, err
-		}
-	}
 	m, _, err := s.repo.GetByID(ctx, id)
 	return m, err
 }
@@ -148,11 +143,6 @@ func normalizeOptions(values []string) []string {
 }
 
 func (s *Service) List(ctx context.Context, category Category, status Status) ([]*Market, error) {
-	if s.payoutSvc != nil {
-		if err := s.payoutSvc.FinalizeEligiblePayouts(ctx); err != nil {
-			return nil, err
-		}
-	}
 	return s.repo.List(ctx, category, status, 50)
 }
 
