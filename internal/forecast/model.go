@@ -84,6 +84,8 @@ type ScoreRecord struct {
 	ProbabilityBps int       `json:"probability_bps"`
 	OutcomeValue   int       `json:"outcome_value"`
 	BrierScore     float64   `json:"brier_score"`
+	NeutralBaselineBrier float64 `json:"neutral_baseline_brier"`
+	SkillVsNeutral float64 `json:"skill_vs_neutral"`
 	CoverageScore  float64   `json:"coverage_score"`
 	RevisionCount  int       `json:"revision_count"`
 	CreatedAt      time.Time `json:"created_at"`
@@ -109,6 +111,8 @@ type ProgramRiskRow struct {
 	OfficialProbabilityBps    int            `json:"official_probability_bps"`
 	CurrentRiskBps            int            `json:"current_risk_bps"`
 	ChangeLast7DaysBps        int            `json:"change_last_7_days_bps"`
+	Has7DayBaseline           bool           `json:"has_7_day_baseline"`
+	ContributorCount          int            `json:"contributor_count"`
 	LatestRationaleExcerpts   []string       `json:"latest_rationale_excerpts"`
 	ResolutionOwner           string         `json:"resolution_owner"`
 	ClosesAt                  time.Time      `json:"closes_at"`
