@@ -55,7 +55,7 @@ func main() {
 
 	userRepo := user.NewRepository(pool)
 	userSvc := user.NewService(userRepo)
-	userHandler := user.NewHandler(userSvc, jwtSecret)
+	userHandler := user.NewHandler(userSvc, jwtSecret, staging != nil)
 
 	marketRepo := market.NewRepository(pool)
 	payoutSvc := trade.NewPayoutService(pool)
