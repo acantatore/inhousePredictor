@@ -86,24 +86,11 @@ func (s *Service) Create(ctx context.Context, p CreateParams) (*Market, error) {
 		NoReserve:       pool.NoReserve,
 		TotalCollateral: p.InitialLiquidity,
 	}
+	if int64(len(options)) > p.InitialLiquidity {
+		return nil, httpx.NewError(400, httpx.CodeValidation, "Initial liquidity must allow at least one point for each option.", nil)
+	}
+	m.Options = allocateInitialOptions(options, p.InitialLiquidity)
 	if err := s.repo.Create(ctx, m, dbPool); err != nil {
-		return nil, err
-	}
-	perOption := p.InitialLiquidity / int64(len(options))
-	if perOption < 1 {
-		perOption = 1
-	}
-	for i, label := range options {
-		option := Option{MarketID: m.ID, Label: label, SortOrder: i, Collateral: perOption, ProbabilityBps: 10000 / len(options)}
-		m.Options = append(m.Options, option)
-	}
-	if err := s.repo.UpsertOptions(ctx, m.ID, m.Options); err != nil {
-		return nil, err
-	}
-	if storedOptions, err := s.repo.GetOptions(ctx, m.ID); err == nil {
-		m.Options = storedOptions
-	}
-	if err := s.repo.RecordSnapshot(ctx, m.ID); err != nil {
 		return nil, err
 	}
 	applyOptionSummary(m)
@@ -119,6 +106,27 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (*Market, error) {
 	}
 	m, _, err := s.repo.GetByID(ctx, id)
 	return m, err
+}
+
+// allocateInitialOptions distributes integral points without losing the remainder.
+// Callers validate that liquidity is sufficient to give each option at least one point.
+func allocateInitialOptions(labels []string, liquidity int64) []Option {
+	count := int64(len(labels))
+	base, extra := liquidity/count, liquidity%count
+	options := make([]Option, 0, len(labels))
+	for i, label := range labels {
+		points := base
+		if int64(i) < extra {
+			points++
+		}
+		options = append(options, Option{
+			Label: label,
+			SortOrder: i,
+			Collateral: points,
+			ProbabilityBps: int(float64(points) / float64(liquidity) * 10000),
+		})
+	}
+	return options
 }
 
 func normalizeOptions(values []string) []string {
@@ -164,10 +172,8 @@ func (s *Service) Resolve(ctx context.Context, req ResolveRequest) error {
 	}); err != nil {
 		return err
 	}
-	if req.Outcome == OutcomeCancelled || s.payoutSvc == nil {
-		return nil
-	}
-	return s.payoutSvc.Payout(ctx, req.MarketID, string(req.Outcome))
+	// Settlement starts only after the dispute window, via the periodic worker.
+	return nil
 }
 
 func (s *Service) Dispute(ctx context.Context, marketID, userID uuid.UUID, reason string) error {
@@ -181,10 +187,8 @@ func (s *Service) ReviewDispute(ctx context.Context, marketID, adminID uuid.UUID
 	if err := s.repo.ReviewDispute(ctx, marketID, adminID, action, outcome, evidenceURL); err != nil {
 		return err
 	}
-	if s.payoutSvc == nil || action != DisputeActionOverrideOutcome || outcome == nil || *outcome == OutcomeCancelled {
-		return nil
-	}
-	return s.payoutSvc.Payout(ctx, marketID, string(*outcome))
+	// The finalizer reads the persisted decision and waits for settlement eligibility.
+	return nil
 }
 
 func (s *Service) ListDisputes(ctx context.Context) ([]*DisputeRecord, error) {
