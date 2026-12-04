@@ -2,17 +2,61 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   go-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Verify dependencies
+        run: go mod verify
+      - name: Run tests (including Testcontainers integration tests)
+        run: go test -count=1 ./...
+      - name: Static checks
+        run: go vet ./...
+      - name: Build backend
+        run: go build ./...
 
-      - name: Run tests
-        run: go test ./...
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Frontend tests (when configured)
+        run: npm run test --if-present
+      - name: Type-check and build frontend
+        run: npm run build
+
+  release-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rehearse startup, API, and database restore
+        env:
+          CI: 'true'
+        run: bash scripts/ci-smoke.sh

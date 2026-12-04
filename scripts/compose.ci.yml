@@ -1,0 +1,27 @@
+# Dedicated CI-only stack; intentionally do not bind migration files into Postgres.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: inhousepredictor
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: isolated-ci-only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d inhousepredictor"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgres://app:isolated-ci-only@postgres:5432/inhousepredictor
+      JWT_SECRET: ${JWT_SECRET:?CI must generate its own signing key}
+      PORT: 8080
+      ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
