@@ -150,7 +150,9 @@ func TestSubmitForecastRejectsAfterCloseAndScoresUsePreCloseSnapshot(t *testing.
 	_, err = svc.SubmitForecast(context.Background(), forecast.SubmitForecastParams{QuestionID: question.ID, UserID: contributor, ProbabilityBps: 7000, Rationale: "Confidence is rising."})
 	require.NoError(t, err)
 
-	_, err = pool.Exec(context.Background(), `UPDATE forecast_questions SET closes_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, question.ID)
+	// Simulate closing immediately after the first accepted revision; the
+	// fixture must not retroactively move the cutoff before that revision.
+	_, err = pool.Exec(context.Background(), `UPDATE forecast_questions SET closes_at = clock_timestamp() WHERE id = $1`, question.ID)
 	require.NoError(t, err)
 
 	_, err = svc.SubmitForecast(context.Background(), forecast.SubmitForecastParams{QuestionID: question.ID, UserID: contributor, ProbabilityBps: 9000, Rationale: "Too late update."})
