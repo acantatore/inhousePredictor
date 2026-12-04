@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -71,7 +72,7 @@ func (s *stagingBundle) validGateCookie(r *http.Request) bool {
 	token, err := jwt.ParseWithClaims(c.Value, &jwt.RegisteredClaims{}, func(*jwt.Token) (any, error) {
 		return s.signingKey[:], nil
 	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired(), jwt.WithIssuer(gateIssuer), jwt.WithSubject(s.username))
-	return err == nil && token.Valid
+	return err == nil && token != nil && token.Valid
 }
 
 // protect wraps the complete router, including registration, API and WebSocket.
@@ -119,7 +120,8 @@ func (s *stagingBundle) serveSPA(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimPrefix(r.URL.Path, "/")
 	if name == "" {
-		name = "index.html"
+		s.serveIndex(w, r)
+		return
 	}
 	if !fs.ValidPath(name) || name == "api" || strings.HasPrefix(name, "api/") {
 		http.NotFound(w, r)
@@ -134,7 +136,11 @@ func (s *stagingBundle) serveSPA(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// ServeContent avoids ServeFileFS's index.html redirect when falling back.
+	s.serveIndex(w, r)
+}
+
+func (s *stagingBundle) serveIndex(w http.ResponseWriter, r *http.Request) {
+	// ServeContent avoids ServeFileFS index redirects for root/deep-link fallback.
 	index, err := s.files.Open("index.html")
 	if err != nil {
 		http.NotFound(w, r)
@@ -146,10 +152,7 @@ func (s *stagingBundle) serveSPA(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	seeker, ok := index.(interface {
-		Read([]byte) (int, error)
-		Seek(int64, int) (int64, error)
-	})
+	seeker, ok := index.(io.ReadSeeker)
 	if !ok {
 		http.Error(w, "Frontend unavailable.", http.StatusServiceUnavailable)
 		return
