@@ -2,6 +2,8 @@ package trade
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,10 +28,14 @@ func (s *PayoutService) FinalizeEligiblePayouts(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var failures []error
 	for i := range ids {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
 		if err := repo.Payout(ctx, ids[i], outcomes[i]); err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("settle market %s: %w", ids[i], err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
