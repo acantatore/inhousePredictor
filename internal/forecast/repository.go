@@ -91,7 +91,7 @@ func (r *Repository) ListQuestions(ctx context.Context, program string, status Q
 	}
 	defer rows.Close()
 
-	var questions []*Question
+	questions := make([]*Question, 0)
 	for rows.Next() {
 		q := &Question{Projection: &Projection{}}
 		var marketYesReserve, marketNoReserve float64
@@ -200,7 +200,7 @@ func (r *Repository) getContributors(ctx context.Context, questionID uuid.UUID) 
 		return nil, fmt.Errorf("list contributors: %w", err)
 	}
 	defer rows.Close()
-	var contributors []Contributor
+	contributors := make([]Contributor, 0)
 	for rows.Next() {
 		var c Contributor
 		if err := rows.Scan(&c.UserID, &c.Name, &c.Email, &c.IsExecutive); err != nil {
@@ -352,7 +352,7 @@ func (r *Repository) ListRevisions(ctx context.Context, questionID uuid.UUID, li
 		return nil, fmt.Errorf("list revisions: %w", err)
 	}
 	defer rows.Close()
-	var revisions []Revision
+	revisions := make([]Revision, 0)
 	for rows.Next() {
 		var rev Revision
 		if err := rows.Scan(&rev.ID, &rev.ForecastQuestionID, &rev.UserID, &rev.UserName, &rev.ProbabilityBps, &rev.Rationale, &rev.CreatedAt); err != nil {
@@ -371,14 +371,36 @@ func (r *Repository) ResolveQuestion(ctx context.Context, questionID, resolverID
 	defer tx.Rollback(ctx)
 
 	var q Question
-	if err := tx.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE forecast_questions
 		SET status = CASE WHEN $1::forecast_question_outcome = 'cancelled' THEN 'cancelled'::forecast_question_status ELSE 'resolved'::forecast_question_status END,
 		    outcome = $1, evidence_url = $2, resolved_at = clock_timestamp(), updated_at = NOW()
 		WHERE id = $3 AND resolver_id = $4 AND status IN ('open', 'closed')
 		RETURNING id, closes_at, resolves_at, resolved_at, linked_market_id, created_at
-	`, string(outcome), evidenceURL, questionID, resolverID).Scan(&q.ID, &q.ClosesAt, &q.ResolvesAt, &q.ResolvedAt, &q.LinkedMarketID, &q.CreatedAt); err != nil {
-		return nil, httpx.NewError(409, httpx.CodeInvalidState, "Forecast question could not be resolved.", err)
+	`, string(outcome), evidenceURL, questionID, resolverID).Scan(&q.ID, &q.ClosesAt, &q.ResolvesAt, &q.ResolvedAt, &q.LinkedMarketID, &q.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// An exact retry by the original resolver is idempotent. A conflicting
+		// result or different evidence must not silently change a terminal outcome.
+		err = tx.QueryRow(ctx, `
+			SELECT id, closes_at, resolves_at, resolved_at, linked_market_id, created_at
+			FROM forecast_questions
+			WHERE id = $1 AND resolver_id = $2 AND status IN ('resolved', 'cancelled')
+			      AND outcome = $3::forecast_question_outcome AND evidence_url = $4
+			FOR UPDATE
+		`, questionID, resolverID, string(outcome), evidenceURL).Scan(&q.ID, &q.ClosesAt, &q.ResolvesAt, &q.ResolvedAt, &q.LinkedMarketID, &q.CreatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, httpx.NewError(409, httpx.CodeInvalidState, "Forecast question could not be resolved.", err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load prior resolution: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("commit resolution retry: %w", err)
+		}
+		return r.GetQuestion(ctx, questionID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("persist forecast resolution: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -394,6 +416,26 @@ func (r *Repository) ResolveQuestion(ctx context.Context, questionID, resolverID
 
 	if err := createScoresTx(ctx, tx, questionID, outcome, scoringCutoff(q.ClosesAt, *q.ResolvedAt), q.CreatedAt); err != nil {
 		return nil, err
+	}
+	// ForecastQuestion owns its linked shadow market lifecycle. Both rows live
+	// in this PostgreSQL database, so never expose a committed forecast outcome
+	// with a stale linked market. Legacy questions with no linked market remain
+	// resolvable, but a configured link must match exactly one shadow market.
+	if q.LinkedMarketID != nil {
+		tag, err := tx.Exec(ctx, `
+			UPDATE markets
+			SET status = CASE WHEN $1::forecast_question_outcome = 'cancelled' THEN 'cancelled'::market_status ELSE 'resolved'::market_status END,
+			    outcome = CASE $1::forecast_question_outcome WHEN 'delivered' THEN 'yes'::market_outcome
+					      WHEN 'not_delivered' THEN 'no'::market_outcome ELSE 'cancelled'::market_outcome END,
+			    evidence_url = $2, closes_at = $3, resolves_at = $4, resolved_at = $5
+			WHERE id = $6 AND forecast_question_id = $7 AND is_shadow = true
+		`, string(outcome), evidenceURL, q.ClosesAt, q.ResolvesAt, q.ResolvedAt, *q.LinkedMarketID, questionID)
+		if err != nil {
+			return nil, fmt.Errorf("sync linked shadow market: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return nil, httpx.NewError(409, httpx.CodeInvalidState, "Linked shadow market is inconsistent; resolution was not saved.", nil)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit resolve question: %w", err)
@@ -472,7 +514,7 @@ func (r *Repository) ListScores(ctx context.Context, questionID uuid.UUID) ([]Sc
 		return nil, fmt.Errorf("list scores: %w", err)
 	}
 	defer rows.Close()
-	var scores []ScoreRecord
+	scores := make([]ScoreRecord, 0)
 	for rows.Next() {
 		var s ScoreRecord
 		if err := rows.Scan(&s.UserID, &s.UserName, &s.ProbabilityBps, &s.OutcomeValue, &s.BrierScore, &s.CoverageScore, &s.RevisionCount, &s.CreatedAt); err != nil {
@@ -509,7 +551,7 @@ func (r *Repository) ListExternalSignals(ctx context.Context, questionID uuid.UU
 		return nil, fmt.Errorf("list external signals: %w", err)
 	}
 	defer rows.Close()
-	var signals []ExternalSignal
+	signals := make([]ExternalSignal, 0)
 	for rows.Next() {
 		var s ExternalSignal
 		if err := rows.Scan(&s.ID, &s.ForecastQuestionID, &s.Source, &s.ProbabilityBps, &s.Note, &s.CapturedAt); err != nil {
@@ -525,7 +567,7 @@ func (r *Repository) ProgramRiskView(ctx context.Context, program string) (*Prog
 	if err != nil {
 		return nil, err
 	}
-	view := &ProgramRiskView{Program: program}
+	view := &ProgramRiskView{Program: program, Questions: make([]ProgramRiskRow, 0)}
 	for _, q := range questions {
 		row := ProgramRiskRow{
 			QuestionID:             q.ID,
