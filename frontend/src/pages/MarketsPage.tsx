@@ -158,6 +158,7 @@ export function MarketsPage() {
             <select className="input" value={status} onChange={(event) => setStatus(event.target.value)}>
               <option value="">All statuses</option>
               <option value="open">Open</option>
+              <option value="closed">Closed (awaiting resolution)</option>
               <option value="resolved">Resolved</option>
               <option value="disputed">Disputed</option>
               <option value="cancelled">Cancelled</option>
@@ -166,10 +167,10 @@ export function MarketsPage() {
           <div>
             <span className="field-label">View</span>
             <div className="trade-toggle view-toggle">
-              <button className={viewMode === 'compact' ? 'trade-toggle-active' : ''} type="button" onClick={() => setViewMode('compact')}>
+              <button className={viewMode === 'compact' ? 'trade-toggle-active' : ''} type="button" aria-pressed={viewMode === 'compact'} onClick={() => setViewMode('compact')}>
                 Compact
               </button>
-              <button className={viewMode === 'expanded' ? 'trade-toggle-active' : ''} type="button" onClick={() => setViewMode('expanded')}>
+              <button className={viewMode === 'expanded' ? 'trade-toggle-active' : ''} type="button" aria-pressed={viewMode === 'expanded'} onClick={() => setViewMode('expanded')}>
                 Expanded
               </button>
             </div>
@@ -221,6 +222,15 @@ export function MarketsPage() {
         markets={sections.open}
         positions={positions}
         expanded={viewMode === 'expanded'}
+      />
+
+      <MarketSection
+        title="Awaiting Resolution"
+        copy="Trading has closed; these questions still need an outcome."
+        markets={sections.closed}
+        positions={positions}
+        expanded={viewMode === 'expanded'}
+        emptyCopy="No closed markets are awaiting resolution."
       />
 
       <MarketSection
