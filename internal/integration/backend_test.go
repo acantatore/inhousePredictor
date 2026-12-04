@@ -129,16 +129,30 @@ func TestPayoutIsIdempotent(t *testing.T) {
 	marketID := createMarket(t, pool, creatorID, resolverID, time.Now().Add(1*time.Hour), time.Now().Add(2*time.Hour))
 	require.NoError(t, makeTrade(t, pool, traderID, marketID, trade.SideYes, 200))
 
+	ctx := context.Background()
+	_, err := pool.Exec(ctx, `
+		UPDATE markets SET status = 'resolved', outcome = 'yes',
+		    resolved_at = NOW() - INTERVAL '72 hours',
+		    dispute_deadline = NOW() - INTERVAL '24 hours'
+		WHERE id = $1
+	`, marketID)
+	require.NoError(t, err)
+
+	var before int64
+	require.NoError(t, pool.QueryRow(ctx, `SELECT balance FROM users WHERE id = $1`, traderID).Scan(&before))
 	payoutSvc := trade.NewPayoutService(pool)
-	require.NoError(t, payoutSvc.Payout(context.Background(), marketID, "yes"))
+	require.NoError(t, payoutSvc.Payout(ctx, marketID, "yes"))
 
 	var firstBalance int64
-	require.NoError(t, pool.QueryRow(context.Background(), `SELECT balance FROM users WHERE id = $1`, traderID).Scan(&firstBalance))
+	var paidAt *time.Time
+	require.NoError(t, pool.QueryRow(ctx, `SELECT balance FROM users WHERE id = $1`, traderID).Scan(&firstBalance))
+	require.Equal(t, before+400, firstBalance, "first payout distributes actual collateral")
+	require.NoError(t, pool.QueryRow(ctx, `SELECT payout_at FROM markets WHERE id = $1`, marketID).Scan(&paidAt))
+	require.NotNil(t, paidAt)
 
-	require.NoError(t, payoutSvc.Payout(context.Background(), marketID, "yes"))
-
+	require.NoError(t, payoutSvc.Payout(ctx, marketID, "yes"))
 	var secondBalance int64
-	require.NoError(t, pool.QueryRow(context.Background(), `SELECT balance FROM users WHERE id = $1`, traderID).Scan(&secondBalance))
+	require.NoError(t, pool.QueryRow(ctx, `SELECT balance FROM users WHERE id = $1`, traderID).Scan(&secondBalance))
 	require.Equal(t, firstBalance, secondBalance)
 }
 
@@ -465,4 +479,98 @@ func TestSellFailsWithInsufficientShares(t *testing.T) {
 	appErr := &httpx.Error{}
 	require.ErrorAs(t, err, &appErr)
 	require.Equal(t, httpx.CodeInsufficientBalance, appErr.Code)
+}
+
+func TestOptionSettlementUsesActualCollateralAfterDisputeWindow(t *testing.T) {
+	pool, cleanup := testutil.StartPostgres(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	creatorID := createUser(t, pool, "creator@example.com", false)
+	resolverID := createUser(t, pool, "resolver@example.com", false)
+	traderID := createUser(t, pool, "trader@example.com", false)
+	payoutSvc := trade.NewPayoutService(pool)
+	svc := market.NewService(market.NewRepository(pool), payoutSvc)
+	m, err := svc.Create(ctx, market.CreateParams{
+		Question: "Which region wins Q3 growth?",
+		Description: "Option settlement",
+		Category: market.CategoryFinancials,
+		Options: []string{"LatAm", "EMEA", "NA"},
+		CreatorID: creatorID, ResolverID: resolverID,
+		InitialLiquidity: 901,
+		ClosesAt: time.Now().Add(24 * time.Hour),
+		ResolvesAt: time.Now().Add(48 * time.Hour),
+	})
+	require.NoError(t, err)
+	optionID := m.Options[0].ID
+	_, err = trade.NewService(trade.NewRepository(pool), nil).Execute(ctx, trade.TradeRequest{
+		UserID: traderID, MarketID: m.ID, OptionID: &optionID, Side: trade.SideYes, Cost: 300,
+	})
+	require.NoError(t, err)
+	require.NoError(t, svc.Resolve(ctx, market.ResolveRequest{
+		MarketID: m.ID, ResolverID: resolverID, Outcome: market.OutcomeYes,
+		WinningOptionID: &optionID, EvidenceURL: "https://example.com/evidence",
+	}))
+
+	// Ordinary resolution retains the dispute window before transferring points.
+	require.NoError(t, payoutSvc.FinalizeEligiblePayouts(ctx))
+	var balance int64
+	require.NoError(t, pool.QueryRow(ctx, `SELECT balance FROM users WHERE id = $1`, traderID).Scan(&balance))
+	require.Equal(t, int64(9700), balance)
+
+	_, err = pool.Exec(ctx, `UPDATE markets SET dispute_deadline = NOW() - INTERVAL '1 hour' WHERE id = $1`, m.ID)
+	require.NoError(t, err)
+	require.NoError(t, payoutSvc.FinalizeEligiblePayouts(ctx))
+	require.NoError(t, pool.QueryRow(ctx, `SELECT balance FROM users WHERE id = $1`, traderID).Scan(&balance))
+	require.Equal(t, int64(10901), balance, "901 initial + 300 traded points distributed")
+	var paidAt *time.Time
+	require.NoError(t, pool.QueryRow(ctx, `SELECT payout_at FROM markets WHERE id = $1`, m.ID).Scan(&paidAt))
+	require.NotNil(t, paidAt)
+}
+
+func TestCancelledOptionMarketRefundsSignedNetContributions(t *testing.T) {
+	pool, cleanup := testutil.StartPostgres(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	creatorID := createUser(t, pool, "creator@example.com", false)
+	resolverID := createUser(t, pool, "resolver@example.com", false)
+	traderID := createUser(t, pool, "trader@example.com", false)
+	payoutSvc := trade.NewPayoutService(pool)
+	marketSvc := market.NewService(market.NewRepository(pool), payoutSvc)
+	m, err := marketSvc.Create(ctx, market.CreateParams{
+		Question: "Which region wins Q3 growth?",
+		Description: "Cancellation refund",
+		Category: market.CategoryFinancials,
+		Options: []string{"LatAm", "EMEA", "NA"},
+		CreatorID: creatorID, ResolverID: resolverID,
+		InitialLiquidity: 900,
+		ClosesAt: time.Now().Add(24 * time.Hour),
+		ResolvesAt: time.Now().Add(48 * time.Hour),
+	})
+	require.NoError(t, err)
+	optionID := m.Options[0].ID
+	tradeSvc := trade.NewService(trade.NewRepository(pool), nil)
+	_, err = tradeSvc.Execute(ctx, trade.TradeRequest{
+		UserID: traderID, MarketID: m.ID, OptionID: &optionID, Side: trade.SideYes, Cost: 300,
+	})
+	require.NoError(t, err)
+	sold, err := tradeSvc.Execute(ctx, trade.TradeRequest{
+		UserID: traderID, MarketID: m.ID, OptionID: &optionID, Side: trade.SideSellYes, Cost: 100,
+	})
+	require.NoError(t, err)
+	require.Negative(t, sold.Cost)
+
+	// Model an approved final cancellation in the fixture.
+	_, err = pool.Exec(ctx, `UPDATE markets SET status = 'cancelled', outcome = 'cancelled' WHERE id = $1`, m.ID)
+	require.NoError(t, err)
+	require.NoError(t, payoutSvc.FinalizeEligiblePayouts(ctx))
+	for _, id := range []uuid.UUID{creatorID, traderID} {
+		var balance int64
+		require.NoError(t, pool.QueryRow(ctx, `SELECT balance FROM users WHERE id = $1`, id).Scan(&balance))
+		require.Equal(t, int64(10000), balance, "refund only net contribution, not gross buys")
+	}
+	var paidAt *time.Time
+	require.NoError(t, pool.QueryRow(ctx, `SELECT payout_at FROM markets WHERE id = $1`, m.ID).Scan(&paidAt))
+	require.NotNil(t, paidAt)
 }
