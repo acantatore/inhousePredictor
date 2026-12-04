@@ -43,6 +43,12 @@ function ProtectedLayout() {
 
 export function App() {
   return (
+    <>
+      {import.meta.env.VITE_STAGING_DEMO === 'true' ? (
+        <div role="status" style={{ padding: '0.65rem 1rem', textAlign: 'center', background: '#fef3c7', color: '#78350f', fontWeight: 600 }}>
+          PRIVATE STAGING · Synthetic data only. Do not enter real employee or business information.
+        </div>
+      ) : null}
     <Routes>
       <Route path="/auth" element={<AuthPage />} />
       <Route element={<ProtectedLayout />}> 
@@ -63,5 +69,6 @@ export function App() {
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
+    </>
   );
 }

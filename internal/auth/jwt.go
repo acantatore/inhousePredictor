@@ -76,13 +76,14 @@ func TokenFromRequest(r *http.Request) string {
 	return strings.TrimSpace(cookie.Value)
 }
 
-func SetTokenCookie(w http.ResponseWriter, token string, expiresAt time.Time) {
+func SetTokenCookie(w http.ResponseWriter, token string, expiresAt time.Time, secure ...bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
 		Value:    token,
 		Path:     "/",
 		Expires:  expiresAt,
 		HttpOnly: true,
+		Secure:   len(secure) > 0 && secure[0],
 		SameSite: http.SameSiteLaxMode,
 	})
 }

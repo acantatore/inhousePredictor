@@ -60,3 +60,13 @@ jobs:
         env:
           CI: 'true'
         run: bash scripts/ci-smoke.sh
+
+  staging-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify private same-origin staging image
+        env:
+          CI: 'true'
+        run: bash scripts/ci-staging-smoke.sh

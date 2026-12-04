@@ -26,6 +26,11 @@ func main() {
 	ctx := context.Background()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	staging, err := loadStagingBundle()
+	if err != nil {
+		logger.Error("staging configuration invalid", "error", err)
+		os.Exit(1)
+	}
 
 	pool, err := db.Connect(ctx)
 	if err != nil {
@@ -50,7 +55,7 @@ func main() {
 
 	userRepo := user.NewRepository(pool)
 	userSvc := user.NewService(userRepo)
-	userHandler := user.NewHandler(userSvc, jwtSecret)
+	userHandler := user.NewHandler(userSvc, jwtSecret, staging != nil)
 
 	marketRepo := market.NewRepository(pool)
 	payoutSvc := trade.NewPayoutService(pool)
@@ -71,11 +76,25 @@ func main() {
 	r.Use(requestLogger(logger))
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RealIP)
-	registerRoutes(r, jwtSecret, hub, userHandler, marketHandler, tradeHandler, forecastHandler)
+	// Preserve root API routes for the existing backend/local development mode.
+	// Bundled staging instead reserves /api and serves React routes at the root.
+	if staging == nil {
+		registerRoutes(r, jwtSecret, hub, userHandler, marketHandler, tradeHandler, forecastHandler)
+	} else {
+		r.Get("/", staging.serveSPA)
+		r.Head("/", staging.serveSPA)
+		r.Get("/*", staging.serveSPA)
+		r.Head("/*", staging.serveSPA)
+	}
 
 	apiRouter := chi.NewRouter()
 	registerRoutes(apiRouter, jwtSecret, hub, userHandler, marketHandler, tradeHandler, forecastHandler)
 	r.Mount("/api", apiRouter)
+
+	var handler http.Handler = r
+	if staging != nil {
+		handler = staging.protect(handler)
+	}
 
 	addr := ":8080"
 	if p := os.Getenv("PORT"); p != "" {
@@ -97,7 +116,7 @@ func main() {
 		settlementWorker.Run(settlementCtx)
 	}()
 
-	server := &http.Server{Addr: addr, Handler: r}
+	server := &http.Server{Addr: addr, Handler: handler}
 	go func() {
 		logger.Info("server listening", "addr", addr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
