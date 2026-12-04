@@ -573,13 +573,21 @@ func (r *Repository) Payout(ctx context.Context, marketID uuid.UUID, outcome str
 	defer tx.Rollback(ctx)
 
 	var totalCollateral int64
-	var payoutAt any
-	if err := tx.QueryRow(ctx,
-		`SELECT p.total_collateral, m.payout_at FROM pools p JOIN markets m ON m.id = p.market_id WHERE p.market_id = $1 FOR UPDATE`, marketID,
-	).Scan(&totalCollateral, &payoutAt); err != nil {
-		return err
+	var payoutAt *time.Time
+	var persistedOutcome *string
+	var eligible bool
+	if err := tx.QueryRow(ctx, `
+		SELECT p.total_collateral, m.payout_at, m.outcome::text,
+		       COALESCE(m.status = 'resolved' AND m.dispute_deadline <= NOW() AND NOT m.is_shadow, false)
+		FROM pools p JOIN markets m ON m.id = p.market_id
+		WHERE p.market_id = $1
+		FOR UPDATE OF m, p
+	`, marketID).Scan(&totalCollateral, &payoutAt, &persistedOutcome, &eligible); err != nil {
+		return fmt.Errorf("lock market for payout: %w", err)
 	}
-	if payoutAt != nil {
+	// Re-check settlement state after acquiring the lock. A concurrent worker or
+	// dispute can change eligibility between discovery and settlement.
+	if payoutAt != nil || !eligible || persistedOutcome == nil || *persistedOutcome != outcome {
 		return tx.Commit(ctx)
 	}
 
@@ -607,13 +615,17 @@ func (r *Repository) Payout(ctx context.Context, marketID uuid.UUID, outcome str
 	}
 
 	var winnerOptionID *uuid.UUID
-	if err := tx.QueryRow(ctx, `SELECT id FROM market_options WHERE market_id = $1 AND is_winner = true`, marketID).Scan(&winnerOptionID); err == nil && winnerOptionID != nil {
+	err = tx.QueryRow(ctx, `SELECT id FROM market_options WHERE market_id = $1 AND is_winner = true`, marketID).Scan(&winnerOptionID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("read winning option: %w", err)
+	}
+	if winnerOptionID != nil {
 		var totalWinning float64
 		if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(shares), 0) FROM option_positions WHERE market_option_id = $1`, *winnerOptionID).Scan(&totalWinning); err != nil {
 			return fmt.Errorf("winner option total: %w", err)
 		}
 		if totalWinning == 0 {
-			return tx.Commit(ctx)
+			return tx.Commit(ctx) // no winner policy is unchanged
 		}
 		payoutPerShare := float64(totalCollateral) / totalWinning
 		if _, err := tx.Exec(ctx, `
@@ -636,8 +648,11 @@ func (r *Repository) Payout(ctx context.Context, marketID uuid.UUID, outcome str
 	var totalWinning float64
 	if err := tx.QueryRow(ctx, fmt.Sprintf(
 		`SELECT COALESCE(SUM(%s), 0) FROM positions WHERE market_id = $1`, col,
-	), marketID).Scan(&totalWinning); err != nil || totalWinning == 0 {
-		return tx.Commit(ctx) // no winners
+	), marketID).Scan(&totalWinning); err != nil {
+		return fmt.Errorf("winner total: %w", err)
+	}
+	if totalWinning == 0 {
+		return tx.Commit(ctx) // no winner policy is unchanged
 	}
 
 	payoutPerShare := float64(totalCollateral) / totalWinning
@@ -663,6 +678,8 @@ func (r *Repository) ReadyForPayout(ctx context.Context) ([]uuid.UUID, []string,
 		SELECT id, outcome::text
 		FROM markets
 		WHERE status = 'resolved'
+		  AND is_shadow = false
+		  AND outcome IS NOT NULL
 		  AND payout_at IS NULL
 		  AND dispute_deadline IS NOT NULL
 		  AND dispute_deadline <= NOW()
