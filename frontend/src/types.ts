@@ -147,6 +147,8 @@ export interface ForecastScoreRecord {
   probability_bps: number;
   outcome_value: number;
   brier_score: number;
+  neutral_baseline_brier?: number;
+  skill_vs_neutral?: number;
   coverage_score: number;
   revision_count: number;
   created_at: string;
@@ -196,17 +198,19 @@ export interface ProgramRiskRow {
   official_probability_bps: number;
   current_risk_bps: number;
   change_last_7_days_bps: number;
-  latest_rationale_excerpts: string[];
+  contributor_count?: number;
+  has_7_day_baseline?: boolean;
+  latest_rationale_excerpts: string[] | null;
   resolution_owner: string;
   closes_at: string;
   resolves_at: string;
-  external_signal_probability?: number | null;
+  external_signal_probability_bps?: number | null;
   status: ForecastQuestionStatus;
 }
 
 export interface ProgramRiskView {
   program: string;
-  questions: ProgramRiskRow[];
+  questions: ProgramRiskRow[] | null;
 }
 
 export interface ApiErrorShape {

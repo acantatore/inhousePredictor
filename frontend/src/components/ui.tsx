@@ -46,6 +46,8 @@ export function AppShell({
       <div className="primary-nav-shell">
         <nav className="primary-nav" aria-label="Primary navigation">
           <NavItem to="/markets">Markets</NavItem>
+          <NavItem to="/forecast-questions">Forecasts</NavItem>
+          <NavItem to="/programs">Programs</NavItem>
           <NavItem to="/portfolio">Portfolio</NavItem>
           <NavItem to="/profile">Profile</NavItem>
           {isAdmin ? <NavItem to="/admin/disputes">Admin</NavItem> : null}
@@ -59,6 +61,8 @@ export function AppShell({
 
       <nav className="mobile-nav" aria-label="Mobile navigation">
         <NavItem to="/markets">Markets</NavItem>
+          <NavItem to="/forecast-questions">Forecasts</NavItem>
+          <NavItem to="/programs">Programs</NavItem>
         <NavItem to="/portfolio">Portfolio</NavItem>
         <NavItem to={isAdmin ? '/admin/disputes' : '/profile'}>{isAdmin ? 'Admin' : 'Profile'}</NavItem>
       </nav>
@@ -160,7 +164,7 @@ export function StatCard({ label, value, detail }: { label: string; value: strin
 }
 
 export function InlineNotice({ tone = 'neutral', children }: { tone?: 'neutral' | 'success' | 'warning' | 'error'; children: ReactNode }) {
-  return <div className={`inline-notice inline-${tone}`}>{children}</div>;
+  return <div className={`inline-notice inline-${tone}`} role={tone === 'error' ? 'alert' : tone === 'success' ? 'status' : undefined}>{children}</div>;
 }
 
 export function TextInput(props: React.InputHTMLAttributes<HTMLInputElement>) {

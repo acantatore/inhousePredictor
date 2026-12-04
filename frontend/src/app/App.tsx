@@ -7,6 +7,11 @@ import { CreateMarketPage } from '../pages/CreateMarketPage';
 import { ResolveMarketPage } from '../pages/ResolveMarketPage';
 import { DisputePage } from '../pages/DisputePage';
 import { AdminDisputesPage } from '../pages/AdminDisputesPage';
+import { ForecastQuestionsPage } from '../pages/ForecastQuestionsPage';
+import { ForecastQuestionPage } from '../pages/ForecastQuestionPage';
+import { CreateForecastQuestionPage } from '../pages/CreateForecastQuestionPage';
+import { ProgramsPage } from '../pages/ProgramsPage';
+import { ProgramRiskPage } from '../pages/ProgramRiskPage';
 import { ProfilePage } from '../pages/ProfilePage';
 import { AppShell, LoadingState } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
@@ -46,6 +51,11 @@ export function App() {
         <Route path="/markets/:id" element={<MarketDetailPage />} />
         <Route path="/markets/:id/resolve" element={<ResolveMarketPage />} />
         <Route path="/markets/:id/dispute" element={<DisputePage />} />
+        <Route path="/forecast-questions" element={<ForecastQuestionsPage />} />
+        <Route path="/forecast-questions/new" element={<CreateForecastQuestionPage />} />
+        <Route path="/forecast-questions/:id" element={<ForecastQuestionPage />} />
+        <Route path="/programs" element={<ProgramsPage />} />
+        <Route path="/programs/:program" element={<ProgramRiskPage />} />
         <Route path="/portfolio" element={<PortfolioPage />} />
         <Route path="/create" element={<CreateMarketPage />} />
         <Route path="/profile" element={<ProfilePage />} />
