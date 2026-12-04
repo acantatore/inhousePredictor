@@ -231,11 +231,25 @@ func (r *Repository) AddRevision(ctx context.Context, rev *Revision) error {
 	}
 	defer tx.Rollback(ctx)
 
+	// Serialize revisions and resolution for each forecast question. A service-level
+	// time check alone cannot establish a consistent cutoff for concurrent writes.
+	var status QuestionStatus
+	var closesAt time.Time
+	if err := tx.QueryRow(ctx, `SELECT status, closes_at FROM forecast_questions WHERE id = $1 FOR UPDATE`, rev.ForecastQuestionID).Scan(&status, &closesAt); err != nil {
+		return fmt.Errorf("lock forecast question: %w", err)
+	}
+	if status != QuestionStatusOpen {
+		return httpx.NewError(409, httpx.CodeMarketClosed, "This forecast question is closed.", nil)
+	}
 	err = tx.QueryRow(ctx, `
-		INSERT INTO forecast_revisions (forecast_question_id, user_id, probability_bps, rationale)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO forecast_revisions (forecast_question_id, user_id, probability_bps, rationale, created_at)
+		SELECT $1, $2, $3, $4, statement_timestamp()
+		WHERE statement_timestamp() < $5
 		RETURNING id, created_at
-	`, rev.ForecastQuestionID, rev.UserID, rev.ProbabilityBps, rev.Rationale).Scan(&rev.ID, &rev.CreatedAt)
+	`, rev.ForecastQuestionID, rev.UserID, rev.ProbabilityBps, rev.Rationale, closesAt).Scan(&rev.ID, &rev.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NewError(409, httpx.CodeMarketClosed, "This forecast question is closed.", nil)
+	}
 	if err != nil {
 		return fmt.Errorf("insert revision: %w", err)
 	}
@@ -300,9 +314,13 @@ func (r *Repository) computeProjectionTx(ctx context.Context, tx pgx.Tx, questio
 	median := medianBps(values)
 	projection.OfficialProbabilityBps = median
 	projection.CurrentRiskBps = 10000 - median
-	var current int
-	_ = tx.QueryRow(ctx, `SELECT official_probability_bps FROM forecast_projections WHERE forecast_question_id = $1`, questionID).Scan(&current)
-	projection.LastChangeBps = median - current
+	var current, previousCount int
+	if err := tx.QueryRow(ctx, `SELECT official_probability_bps, contributor_count FROM forecast_projections WHERE forecast_question_id = $1`, questionID).Scan(&current, &previousCount); err != nil {
+		return nil, fmt.Errorf("load previous projection: %w", err)
+	}
+	if previousCount > 0 {
+		projection.LastChangeBps = median - current
+	}
 	return projection, nil
 }
 
@@ -355,27 +373,28 @@ func (r *Repository) ResolveQuestion(ctx context.Context, questionID, resolverID
 	var q Question
 	if err := tx.QueryRow(ctx, `
 		UPDATE forecast_questions
-		SET status = 'resolved', outcome = $1, evidence_url = $2, resolved_at = NOW(), updated_at = NOW()
+		SET status = CASE WHEN $1::forecast_question_outcome = 'cancelled' THEN 'cancelled'::forecast_question_status ELSE 'resolved'::forecast_question_status END,
+		    outcome = $1, evidence_url = $2, resolved_at = clock_timestamp(), updated_at = NOW()
 		WHERE id = $3 AND resolver_id = $4 AND status IN ('open', 'closed')
-		RETURNING id, closes_at, resolves_at, resolved_at, linked_market_id
-	`, string(outcome), evidenceURL, questionID, resolverID).Scan(&q.ID, &q.ClosesAt, &q.ResolvesAt, &q.ResolvedAt, &q.LinkedMarketID); err != nil {
+		RETURNING id, closes_at, resolves_at, resolved_at, linked_market_id, created_at
+	`, string(outcome), evidenceURL, questionID, resolverID).Scan(&q.ID, &q.ClosesAt, &q.ResolvesAt, &q.ResolvedAt, &q.LinkedMarketID, &q.CreatedAt); err != nil {
 		return nil, httpx.NewError(409, httpx.CodeInvalidState, "Forecast question could not be resolved.", err)
 	}
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO forecast_snapshots (forecast_question_id, user_id, forecast_revision_id, probability_bps, rationale)
-		SELECT forecast_question_id, user_id, forecast_revision_id, probability_bps, rationale
-		FROM forecast_latest_active
-		WHERE forecast_question_id = $1
-		ON CONFLICT (forecast_question_id, user_id) DO UPDATE
-		SET forecast_revision_id = EXCLUDED.forecast_revision_id,
-		    probability_bps = EXCLUDED.probability_bps,
-		    rationale = EXCLUDED.rationale,
-		    snapshotted_at = NOW()
-	`, questionID); err != nil {
+		SELECT DISTINCT ON (user_id) forecast_question_id, user_id, id, probability_bps, rationale
+		FROM forecast_revisions
+		WHERE forecast_question_id = $1 AND created_at < $2
+		ORDER BY user_id, created_at DESC, id DESC
+		ON CONFLICT (forecast_question_id, user_id) DO NOTHING
+	`, questionID, scoringCutoff(q.ClosesAt, *q.ResolvedAt)); err != nil {
 		return nil, fmt.Errorf("snapshot forecasts at close: %w", err)
 	}
 
+	if err := createScoresTx(ctx, tx, questionID, outcome, scoringCutoff(q.ClosesAt, *q.ResolvedAt), q.CreatedAt); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit resolve question: %w", err)
 	}
@@ -383,41 +402,48 @@ func (r *Repository) ResolveQuestion(ctx context.Context, questionID, resolverID
 	return r.GetQuestion(ctx, questionID)
 }
 
-func (r *Repository) CreateScores(ctx context.Context, questionID uuid.UUID, outcome QuestionOutcome, closesAt, createdAt time.Time) error {
-	rows, err := r.db.Query(ctx, `
-		SELECT fs.user_id, u.name, fs.probability_bps, fs.forecast_revision_id,
-		       (SELECT COUNT(*) FROM forecast_revisions fr WHERE fr.forecast_question_id = fs.forecast_question_id AND fr.user_id = fs.user_id) AS revision_count,
-		       (SELECT MIN(fr.created_at) FROM forecast_revisions fr WHERE fr.forecast_question_id = fs.forecast_question_id AND fr.user_id = fs.user_id) AS first_revision_at
+func createScoresTx(ctx context.Context, tx pgx.Tx, questionID uuid.UUID, outcome QuestionOutcome, cutoff, createdAt time.Time) error {
+	// Cancelled questions have no binary ground truth and are never scored.
+	outcomeValue, ok := binaryOutcome(outcome)
+	if !ok {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT fs.user_id, fs.probability_bps,
+		       (SELECT COUNT(*) FROM forecast_revisions fr
+		        WHERE fr.forecast_question_id = fs.forecast_question_id AND fr.user_id = fs.user_id AND fr.created_at < $2),
+		       (SELECT MIN(fr.created_at) FROM forecast_revisions fr
+		        WHERE fr.forecast_question_id = fs.forecast_question_id AND fr.user_id = fs.user_id AND fr.created_at < $2)
 		FROM forecast_snapshots fs
-		JOIN users u ON u.id = fs.user_id
 		WHERE fs.forecast_question_id = $1
-	`, questionID)
+	`, questionID, cutoff)
 	if err != nil {
 		return fmt.Errorf("load snapshots for scoring: %w", err)
 	}
 	defer rows.Close()
-	outcomeValue := 0
-	if outcome == OutcomeDelivered {
-		outcomeValue = 1
+	type scored struct {
+		userID uuid.UUID
+		probabilityBps, revisionCount int
+		brier, coverage float64
 	}
+	var records []scored
 	for rows.Next() {
-		var userID uuid.UUID
-		var userName string
-		var probabilityBps, revisionCount int
-		var revisionID uuid.UUID
+		var rec scored
 		var firstRevisionAt time.Time
-		if err := rows.Scan(&userID, &userName, &probabilityBps, &revisionID, &revisionCount, &firstRevisionAt); err != nil {
+		if err := rows.Scan(&rec.userID, &rec.probabilityBps, &rec.revisionCount, &firstRevisionAt); err != nil {
 			return fmt.Errorf("scan scoring snapshot: %w", err)
 		}
-		p := float64(probabilityBps) / 10000.0
-		y := float64(outcomeValue)
-		brier := math.Pow(p-y, 2)
-		denominator := closesAt.Sub(createdAt).Hours()
-		coverage := 1.0
-		if denominator > 0 {
-			coverage = math.Min(1, math.Max(0, closesAt.Sub(firstRevisionAt).Hours()/denominator))
-		}
-		if _, err := r.db.Exec(ctx, `
+		rec.brier = brierScore(rec.probabilityBps, outcomeValue)
+		rec.coverage = coverageScore(createdAt, cutoff, firstRevisionAt)
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate scoring snapshots: %w", err)
+	}
+	// pgx transactions use one connection: finish reading before writing.
+	rows.Close()
+	for _, rec := range records {
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO forecast_score_records (forecast_question_id, user_id, probability_bps, outcome_value, brier_score, coverage_score, revision_count)
 			VALUES ($1,$2,$3,$4,$5,$6,$7)
 			ON CONFLICT (forecast_question_id, user_id)
@@ -425,13 +451,12 @@ func (r *Repository) CreateScores(ctx context.Context, questionID uuid.UUID, out
 			              outcome_value = EXCLUDED.outcome_value,
 			              brier_score = EXCLUDED.brier_score,
 			              coverage_score = EXCLUDED.coverage_score,
-			              revision_count = EXCLUDED.revision_count,
-			              created_at = NOW()
-		`, questionID, userID, probabilityBps, outcomeValue, brier, coverage, revisionCount); err != nil {
+			              revision_count = EXCLUDED.revision_count
+		`, questionID, rec.userID, rec.probabilityBps, outcomeValue, rec.brier, rec.coverage, rec.revisionCount); err != nil {
 			return fmt.Errorf("upsert score record: %w", err)
 		}
 	}
-	return rows.Err()
+	return nil
 }
 
 func (r *Repository) ListScores(ctx context.Context, questionID uuid.UUID) ([]ScoreRecord, error) {
@@ -439,7 +464,8 @@ func (r *Repository) ListScores(ctx context.Context, questionID uuid.UUID) ([]Sc
 		SELECT fsr.user_id, u.name, fsr.probability_bps, fsr.outcome_value, fsr.brier_score, fsr.coverage_score, fsr.revision_count, fsr.created_at
 		FROM forecast_score_records fsr
 		JOIN users u ON u.id = fsr.user_id
-		WHERE fsr.forecast_question_id = $1
+		JOIN forecast_questions fq ON fq.id = fsr.forecast_question_id
+		WHERE fsr.forecast_question_id = $1 AND fq.outcome IN ('delivered','not_delivered')
 		ORDER BY fsr.brier_score ASC
 	`, questionID)
 	if err != nil {
@@ -452,6 +478,8 @@ func (r *Repository) ListScores(ctx context.Context, questionID uuid.UUID) ([]Sc
 		if err := rows.Scan(&s.UserID, &s.UserName, &s.ProbabilityBps, &s.OutcomeValue, &s.BrierScore, &s.CoverageScore, &s.RevisionCount, &s.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan score: %w", err)
 		}
+		s.NeutralBaselineBrier = neutralBaselineBrier
+		s.SkillVsNeutral = skillVsNeutral(s.BrierScore)
 		scores = append(scores, s)
 	}
 	return scores, rows.Err()
@@ -504,14 +532,19 @@ func (r *Repository) ProgramRiskView(ctx context.Context, program string) (*Prog
 			Title:                  q.Title,
 			OfficialProbabilityBps: q.Projection.OfficialProbabilityBps,
 			CurrentRiskBps:         q.Projection.CurrentRiskBps,
+			ContributorCount:       q.Projection.ContributorCount,
 			ResolutionOwner:        q.ResolverName,
 			ClosesAt:               q.ClosesAt,
 			ResolvesAt:             q.ResolvesAt,
 			Status:                 q.Status,
 		}
-		changeBps, err := r.changeLast7Days(ctx, q.ID, q.Projection.OfficialProbabilityBps)
-		if err == nil {
+		if row.ContributorCount > 0 {
+			changeBps, hasBaseline, err := r.changeLast7Days(ctx, q.ID, q.Projection.OfficialProbabilityBps)
+			if err != nil {
+				return nil, fmt.Errorf("calculate 7-day forecast change: %w", err)
+			}
 			row.ChangeLast7DaysBps = changeBps
+			row.Has7DayBaseline = hasBaseline
 		}
 		if len(q.ExternalSignals) == 0 {
 			signals, err := r.ListExternalSignals(ctx, q.ID)
@@ -539,30 +572,34 @@ func (r *Repository) ProgramRiskView(ctx context.Context, program string) (*Prog
 	return view, nil
 }
 
-func (r *Repository) changeLast7Days(ctx context.Context, questionID uuid.UUID, currentOfficial int) (int, error) {
+func (r *Repository) changeLast7Days(ctx context.Context, questionID uuid.UUID, currentOfficial int) (int, bool, error) {
+	// Reconstruct the official projection seven days ago using one latest
+	// revision per contributor, not the median of every change within the week.
 	rows, err := r.db.Query(ctx, `
-		SELECT probability_bps
+		SELECT DISTINCT ON (user_id) probability_bps
 		FROM forecast_revisions
-		WHERE forecast_question_id = $1 AND created_at >= NOW() - INTERVAL '7 days'
-		ORDER BY created_at ASC
+		WHERE forecast_question_id = $1 AND created_at <= NOW() - INTERVAL '7 days'
+		ORDER BY user_id, created_at DESC, id DESC
 	`, questionID)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer rows.Close()
 	var values []int
 	for rows.Next() {
 		var value int
 		if err := rows.Scan(&value); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		values = append(values, value)
 	}
-	if len(values) == 0 {
-		return 0, nil
+	if err := rows.Err(); err != nil {
+		return 0, false, err
 	}
-	baseline := medianBps(values)
-	return currentOfficial - baseline, nil
+	if len(values) == 0 {
+		return 0, false, nil
+	}
+	return currentOfficial - medianBps(values), true, nil
 }
 
 func (r *Repository) EnqueueJob(ctx context.Context, kind string, payload any, runAt time.Time, dedupeKey string) error {
