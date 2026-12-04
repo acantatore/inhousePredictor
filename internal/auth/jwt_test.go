@@ -25,6 +25,21 @@ func TestNewTokenRoundTrip(t *testing.T) {
 	require.NotNil(t, claims.RegisteredClaims.IssuedAt)
 }
 
+func TestNewTokenRequiresUserAndSigningConfiguration(t *testing.T) {
+	_, err := NewToken(uuid.Nil, false, "test-only-secret")
+	require.ErrorIs(t, err, ErrInvalidToken)
+	_, err = NewToken(uuid.New(), false, "")
+	require.ErrorIs(t, err, ErrInvalidToken)
+}
+
+func TestParseTokenRequiresSigningConfiguration(t *testing.T) {
+	token, err := NewToken(uuid.New(), false, "test-only-secret")
+	require.NoError(t, err)
+
+	_, err = ParseToken(token, "")
+	require.ErrorIs(t, err, ErrInvalidToken)
+}
+
 func TestParseTokenRejectsWrongSecret(t *testing.T) {
 	token, err := NewToken(uuid.New(), false, "right-secret")
 	require.NoError(t, err)
