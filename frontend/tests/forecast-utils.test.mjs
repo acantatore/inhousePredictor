@@ -9,7 +9,7 @@ const { outputText } = ts.transpileModule(source, { compilerOptions: {
   module: ts.ModuleKind.ES2020, target: ts.ScriptTarget.ES2020,
 }});
 const { forecastProbabilityLabel, initialForecastProbability, validEvidenceUrl,
-  partitionMarkets } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
+  partitionMarkets, safeList, ownForecastRecords, formatBpsDelta } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
 test('zero probability is a real forecast, not missing data', () => {
   assert.equal(forecastProbabilityLabel(0, 1), '0%');
@@ -41,4 +41,25 @@ test('forecast and program routes are inside the protected layout', async () => 
   for (const path of ['/forecast-questions', '/forecast-questions/new', '/forecast-questions/:id', '/programs', '/programs/:program']) {
     assert.ok(protectedRoutes.includes('path="' + path + '"'), 'Missing route ' + path);
   }
+});
+
+test('Go null slices render as empty lists and no individual records leak in the default view', () => {
+  assert.deepEqual(safeList(null), []);
+  assert.deepEqual(safeList(undefined), []);
+  const fixture = { questions: [{ latest_rationale_excerpts: null }] };
+  assert.deepEqual(safeList(fixture.questions[0].latest_rationale_excerpts), []);
+  const records = [{ user_id: 'other', rationale: 'private' }, { user_id: 'me', rationale: 'mine' }];
+  assert.deepEqual(ownForecastRecords(records, 'me'), [records[1]]);
+  assert.deepEqual(ownForecastRecords(records, undefined), []);
+});
+test('signed basis point changes are rendered in percentage points', () => {
+  assert.equal(formatBpsDelta(-125), '-1.25 pp');
+  assert.equal(formatBpsDelta(0), '+0.00 pp');
+  assert.equal(formatBpsDelta(100), '+1.00 pp');
+});
+test('program risk uses the payload field in basis points and hides individual excerpts', async () => {
+  const source = await readFile(new URL('../src/pages/ProgramRiskPage.tsx', import.meta.url), 'utf8');
+  assert.ok(source.includes('formatBpsPercent(row.external_signal_probability_bps)'));
+  assert.ok(source.includes('safeList(view.questions).map'));
+  assert.ok(source.includes('safeList(row.latest_rationale_excerpts).length'));
 });

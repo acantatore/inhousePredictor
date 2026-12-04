@@ -200,17 +200,17 @@ export interface ProgramRiskRow {
   change_last_7_days_bps: number;
   contributor_count?: number;
   has_7_day_baseline?: boolean;
-  latest_rationale_excerpts: string[];
+  latest_rationale_excerpts: string[] | null;
   resolution_owner: string;
   closes_at: string;
   resolves_at: string;
-  external_signal_probability?: number | null;
+  external_signal_probability_bps?: number | null;
   status: ForecastQuestionStatus;
 }
 
 export interface ProgramRiskView {
   program: string;
-  questions: ProgramRiskRow[];
+  questions: ProgramRiskRow[] | null;
 }
 
 export interface ApiErrorShape {

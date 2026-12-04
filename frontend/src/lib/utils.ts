@@ -31,6 +31,18 @@ export const forecastStatuses: Array<{ value: ForecastQuestionStatus; label: str
   { value: 'cancelled', label: 'Cancelled' },
 ];
 
+export function safeList<T>(items: readonly T[] | null | undefined): readonly T[] {
+  return items ?? [];
+}
+
+export function ownForecastRecords<T extends { user_id: string }>(items: readonly T[] | null | undefined, userId?: string): readonly T[] {
+  return userId ? safeList(items).filter((item) => item.user_id === userId) : [];
+}
+
+export function formatBpsDelta(value: number) {
+  return `${value >= 0 ? '+' : '-'}${(Math.abs(value) / 100).toFixed(2)} pp`;
+}
+
 export function forecastProbabilityLabel(value: number | undefined, contributorCount: number | undefined) {
   return typeof value === 'number' && contributorCount !== undefined && contributorCount > 0
     ? formatBpsPercent(value)

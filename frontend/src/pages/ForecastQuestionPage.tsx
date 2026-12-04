@@ -4,7 +4,7 @@ import { api, ApiError } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import type { ExternalSignalSnapshot, ForecastQuestion, ForecastQuestionOutcome, Market, Position } from '../types';
 import { Card, EmptyState, ErrorState, Field, InlineNotice, LoadingState, SectionHeader, StatusPill, TextArea } from '../components/ui';
-import { forecastProbabilityLabel, formatBpsPercent, formatDate, initialForecastProbability, isForecastClosed, validEvidenceUrl } from '../lib/utils';
+import { forecastProbabilityLabel, formatBpsPercent, formatDate, initialForecastProbability, isForecastClosed, ownForecastRecords, validEvidenceUrl } from '../lib/utils';
 import { TradeTicket } from '../components/TradeTicket';
 
 export function ForecastQuestionPage() {
@@ -165,6 +165,12 @@ export function ForecastQuestionPage() {
           <InlineNotice tone="neutral">Close {formatDate(question.closes_at)}</InlineNotice>
           <InlineNotice tone="neutral">Resolve {formatDate(question.resolves_at)}</InlineNotice>
         </div>
+        <div className="stack-sm">
+          <strong>Resolution rule</strong>
+          <p>{question.resolution_rule}</p>
+          {question.outcome ? <p>Final outcome: {question.outcome.replace(/_/g, ' ')} · {formatDate(question.resolved_at)}</p> : null}
+          {question.evidence_url && validEvidenceUrl(question.evidence_url) ? <a href={question.evidence_url} target="_blank" rel="noopener noreferrer">Resolution evidence</a> : null}
+        </div>
       </Card>
 
       {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
@@ -178,7 +184,7 @@ export function ForecastQuestionPage() {
               <Field label="Probability">
                 <input className="input" type="range" aria-valuetext={formatBpsPercent(probability)} min={0} max={10000} step={100} value={probability} onChange={(event) => setProbability(Number(event.target.value))} />
               </Field>
-              <InlineNotice tone="neutral">Current submission: {formatBpsPercent(probability)}</InlineNotice>
+              <InlineNotice tone="neutral">Draft probability: {formatBpsPercent(probability)}</InlineNotice>
               <Field label="Rationale">
                 <TextArea value={rationale} onChange={(event) => setRationale(event.target.value)} placeholder="What changed? What evidence matters?" />
               </Field>
@@ -215,11 +221,11 @@ export function ForecastQuestionPage() {
       </div>
 
       <Card>
-        <SectionHeader title="Rationale trail" copy="Show why confidence moved, not just where it landed." />
+        <SectionHeader title="Your recent rationale trail" copy="Only your available recent revisions are displayed. Individual records from others are withheld pending pilot access policy." />
         <div className="stack-sm">
-          {(question.latest_rationales || []).map((revision) => (
+          {ownForecastRecords(question.latest_rationales, user?.id).map((revision) => (
             <div className="question-card" key={revision.id}>
-              <div className="row row-wrap"><strong>{revision.user_name}</strong><span>{formatBpsPercent(revision.probability_bps)} · {formatDate(revision.created_at)}</span></div>
+              <div className="row row-wrap"><strong>Your revision</strong><span>{formatBpsPercent(revision.probability_bps)} · {formatDate(revision.created_at)}</span></div>
               <p>{revision.rationale}</p>
             </div>
           ))}
@@ -227,13 +233,13 @@ export function ForecastQuestionPage() {
       </Card>
 
       <Card>
-        <SectionHeader title="Contributor scorecard" copy="Brier score is the official individual score. Coverage stays secondary." />
+        <SectionHeader title="Your forecast score" copy="Individual scoring is private in the pilot view. Brier score rewards calibrated probability estimates." />
         <div className="stack-sm">
-          {(question.scores || []).length === 0 ? <InlineNotice tone="neutral">Scores appear after resolution.</InlineNotice> : null}
-          {(question.scores || []).map((score) => (
+          {question.outcome === 'cancelled' ? <InlineNotice tone="neutral">Cancelled questions are not scored.</InlineNotice> : ownForecastRecords(question.scores, user?.id).length === 0 ? <InlineNotice tone="neutral">Your score appears after resolution if a forecast was recorded.</InlineNotice> : null}
+          {(question.outcome === 'cancelled' ? [] : ownForecastRecords(question.scores, user?.id)).map((score) => (
             <div className="activity-row activity-row-rich" key={score.user_id}>
               <div>
-                <strong>{score.user_name}</strong>
+                <strong>Your score</strong>
                 <small>Probability at close: {formatBpsPercent(score.probability_bps)}</small>
               </div>
               <div className="stack-sm align-end">

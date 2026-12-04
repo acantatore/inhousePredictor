@@ -36,7 +36,7 @@ export function ProgramsPage() {
   return (
     <div className="stack-lg">
       <Card>
-        <SectionHeader title="Program views" copy="Choose the program-level slice you want to review. Each one shows the official internal forecast, current risk, rationale excerpts, and external overlays." />
+        <SectionHeader title="Program views" copy="Choose the program-level slice you want to review. Each one shows the official internal forecast, current risk and external overlays." />
       </Card>
       <div className="stack-md">
         {groups.map(([program, items]) => (
@@ -47,8 +47,9 @@ export function ProgramsPage() {
                 <small>{items.length} commitment forecasts in this slice</small>
               </div>
               <strong>{(() => {
-                const measured = items.filter((item) => Boolean(item.projection?.contributor_count));
-                return measured.length ? `${Math.round(measured.reduce((sum, item) => sum + (item.projection?.current_risk_bps ?? 0), 0) / measured.length / 100)}% avg risk (${measured.length}/${items.length})` : 'Not enough forecasts';
+                const active = items.filter((item) => item.status === 'open' || item.status === 'closed');
+                const measured = active.filter((item) => Boolean(item.projection?.contributor_count));
+                return measured.length ? `${Math.round(measured.reduce((sum, item) => sum + (item.projection?.current_risk_bps ?? 0), 0) / measured.length / 100)}% avg active risk (${measured.length}/${active.length})` : 'No measured active forecasts';
               })()}</strong>
             </Card>
           </Link>
