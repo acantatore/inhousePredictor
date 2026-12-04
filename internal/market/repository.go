@@ -62,6 +62,31 @@ func (r *Repository) Create(ctx context.Context, m *Market, p *Pool) error {
 		return httpx.NewError(409, httpx.CodeInsufficientBalance, "You do not have enough points to create this market.", nil)
 	}
 
+	// Options and the initial probability snapshot are part of the market.
+	// A failed write must roll back the creator's debit and market/pool inserts.
+	if len(m.Options) > 0 {
+		points := make(map[string]int64, len(m.Options))
+		for i := range m.Options {
+			option := &m.Options[i]
+			option.MarketID = m.ID
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO market_options (market_id, label, sort_order, collateral, is_winner)
+				VALUES ($1,$2,$3,$4,$5)
+				RETURNING id
+			`, m.ID, option.Label, option.SortOrder, option.Collateral, option.IsWinner).Scan(&option.ID); err != nil {
+				return fmt.Errorf("insert initial option: %w", err)
+			}
+			points[option.Label] = option.Collateral
+		}
+		raw, err := json.Marshal(points)
+		if err != nil {
+			return fmt.Errorf("marshal initial probability snapshot: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO market_probability_snapshots (market_id, points) VALUES ($1, $2)`, m.ID, raw); err != nil {
+			return fmt.Errorf("insert initial probability snapshot: %w", err)
+		}
+	}
+
 	return tx.Commit(ctx)
 }
 
@@ -393,9 +418,13 @@ func (r *Repository) Resolve(ctx context.Context, p ResolveParams) error {
 	if _, err := tx.Exec(ctx, `UPDATE market_options SET is_winner = false WHERE market_id = $1`, p.MarketID); err != nil {
 		return fmt.Errorf("clear winning options: %w", err)
 	}
-	if p.WinningOptionID != nil {
-		if _, err := tx.Exec(ctx, `UPDATE market_options SET is_winner = true WHERE id = $1 AND market_id = $2`, *p.WinningOptionID, p.MarketID); err != nil {
+	if p.WinningOptionID != nil && p.Outcome != OutcomeCancelled {
+		tag, err := tx.Exec(ctx, `UPDATE market_options SET is_winner = true WHERE id = $1 AND market_id = $2`, *p.WinningOptionID, p.MarketID)
+		if err != nil {
 			return fmt.Errorf("set winning option: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return httpx.NewError(400, httpx.CodeValidation, "Winning option must belong to this market.", nil)
 		}
 	}
 	return tx.Commit(ctx)
@@ -444,11 +473,15 @@ func (r *Repository) ReviewDispute(ctx context.Context, marketID, adminID uuid.U
 	defer tx.Rollback(ctx)
 
 	var status Status
-	if err := tx.QueryRow(ctx, `SELECT status FROM markets WHERE id = $1 FOR UPDATE`, marketID).Scan(&status); err != nil {
+	var payoutAt *time.Time
+	if err := tx.QueryRow(ctx, `SELECT status, payout_at FROM markets WHERE id = $1 FOR UPDATE`, marketID).Scan(&status, &payoutAt); err != nil {
 		return httpx.NewError(404, httpx.CodeNotFound, "Market not found.", err)
 	}
 	if status != StatusDisputed {
 		return httpx.NewError(409, httpx.CodeInvalidState, "This market is not awaiting dispute review.", nil)
+	}
+	if payoutAt != nil {
+		return httpx.NewError(409, httpx.CodeInvalidState, "Already-settled markets require manual reconciliation.", nil)
 	}
 
 	switch action {
@@ -458,10 +491,28 @@ func (r *Repository) ReviewDispute(ctx context.Context, marketID, adminID uuid.U
 		if outcome == nil || evidenceURL == nil {
 			return httpx.NewError(400, httpx.CodeValidation, "Override outcome requires a new outcome and evidence link.", nil)
 		}
-		_, err = tx.Exec(ctx, `UPDATE markets SET status = 'resolved', outcome = $1, evidence_url = $2, payout_at = NULL WHERE id = $3`, string(*outcome), *evidenceURL, marketID)
+		if *outcome != OutcomeYes && *outcome != OutcomeNo && *outcome != OutcomeCancelled {
+			return httpx.NewError(400, httpx.CodeValidation, "Invalid override outcome.", nil)
+		}
+		if *outcome != OutcomeCancelled {
+			var hasOptionTrades bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM option_trades WHERE market_id = $1)`, marketID).Scan(&hasOptionTrades); err != nil {
+				return err
+			}
+			if hasOptionTrades {
+				return httpx.NewError(409, httpx.CodeInvalidState, "Overriding an option market requires an explicit winning option.", nil)
+			}
+		}
+		_, err = tx.Exec(ctx, `UPDATE markets SET status = 'resolved', outcome = $1, evidence_url = $2 WHERE id = $3`, string(*outcome), *evidenceURL, marketID)
+		if err == nil {
+			_, err = tx.Exec(ctx, `UPDATE market_options SET is_winner = (LOWER(label) = $2 AND $2 IN ('yes','no')) WHERE market_id = $1`, marketID, string(*outcome))
+		}
 	case DisputeActionCancelMarket:
 		cancelled := OutcomeCancelled
-		_, err = tx.Exec(ctx, `UPDATE markets SET status = 'cancelled', outcome = $1, payout_at = NULL WHERE id = $2`, string(cancelled), marketID)
+		_, err = tx.Exec(ctx, `UPDATE markets SET status = 'cancelled', outcome = $1 WHERE id = $2`, string(cancelled), marketID)
+		if err == nil {
+			_, err = tx.Exec(ctx, `UPDATE market_options SET is_winner = false WHERE market_id = $1`, marketID)
+		}
 	default:
 		return httpx.NewError(400, httpx.CodeValidation, "Invalid dispute action.", nil)
 	}
