@@ -39,9 +39,9 @@ export function ProgramRiskPage() {
               <StatusPill status={row.status as any} />
             </div>
             <div className="info-grid">
-              <div className="stat-card"><span>Official forecast</span><strong>{formatBpsPercent(row.official_probability_bps)}</strong></div>
-              <div className="stat-card"><span>Current risk</span><strong>{formatBpsPercent(row.current_risk_bps)}</strong></div>
-              <div className="stat-card"><span>7-day change</span><strong>{row.change_last_7_days_bps >= 0 ? '+' : ''}{formatBpsPercent(Math.abs(row.change_last_7_days_bps))}</strong></div>
+              <div className="stat-card"><span>Official forecast</span><strong>{row.contributor_count === 0 ? 'Not enough forecasts' : formatBpsPercent(row.official_probability_bps)}</strong></div>
+              <div className="stat-card"><span>Current risk</span><strong>{row.contributor_count === 0 ? 'Not enough forecasts' : formatBpsPercent(row.current_risk_bps)}</strong></div>
+              <div className="stat-card"><span>7-day change</span><strong>{row.has_7_day_baseline ? `${row.change_last_7_days_bps >= 0 ? '+' : '-'}${formatBpsPercent(Math.abs(row.change_last_7_days_bps))}` : 'No comparable history'}</strong></div>
               <div className="stat-card"><span>Resolve by</span><strong>{formatDate(row.resolves_at)}</strong></div>
             </div>
             <div className="stack-sm">

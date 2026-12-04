@@ -196,6 +196,8 @@ export interface ProgramRiskRow {
   official_probability_bps: number;
   current_risk_bps: number;
   change_last_7_days_bps: number;
+  contributor_count?: number;
+  has_7_day_baseline?: boolean;
   latest_rationale_excerpts: string[];
   resolution_owner: string;
   closes_at: string;

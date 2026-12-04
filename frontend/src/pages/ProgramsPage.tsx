@@ -46,7 +46,10 @@ export function ProgramsPage() {
                 <strong>{program}</strong>
                 <small>{items.length} commitment forecasts in this slice</small>
               </div>
-              <strong>{Math.round(items.reduce((sum, item) => sum + (item.projection?.current_risk_bps || 0), 0) / Math.max(items.length, 1) / 100)}% avg risk</strong>
+              <strong>{(() => {
+                const measured = items.filter((item) => Boolean(item.projection?.contributor_count));
+                return measured.length ? `${Math.round(measured.reduce((sum, item) => sum + (item.projection?.current_risk_bps ?? 0), 0) / measured.length / 100)}% avg risk (${measured.length}/${items.length})` : 'Not enough forecasts';
+              })()}</strong>
             </Card>
           </Link>
         ))}

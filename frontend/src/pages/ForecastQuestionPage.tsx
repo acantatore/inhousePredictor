@@ -4,7 +4,7 @@ import { api, ApiError } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import type { ExternalSignalSnapshot, ForecastQuestion, ForecastQuestionOutcome, Market, Position } from '../types';
 import { Card, EmptyState, ErrorState, Field, InlineNotice, LoadingState, SectionHeader, StatusPill, TextArea } from '../components/ui';
-import { formatBpsPercent, formatDate } from '../lib/utils';
+import { forecastProbabilityLabel, formatBpsPercent, formatDate, initialForecastProbability, isForecastClosed, validEvidenceUrl } from '../lib/utils';
 import { TradeTicket } from '../components/TradeTicket';
 
 export function ForecastQuestionPage() {
@@ -15,7 +15,10 @@ export function ForecastQuestionPage() {
   const [positions, setPositions] = useState<Position[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [probability, setProbability] = useState(6200);
+  const [probability, setProbability] = useState(5000);
+  const [evidenceUrl, setEvidenceUrl] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
   const [rationale, setRationale] = useState('');
   const [signal, setSignal] = useState<Pick<ExternalSignalSnapshot, 'source' | 'probability_bps' | 'note'>>({ source: 'Polymarket', probability_bps: 5400, note: '' });
 
@@ -24,52 +27,71 @@ export function ForecastQuestionPage() {
 
   useEffect(() => {
     if (!token) return;
+    let active = true;
     setIsLoading(true);
+    setError(null);
+    setMessage(null);
+    setEvidenceUrl('');
+    setRationale('');
+    setLinkedMarket(null);
+    setPositions([]);
     api.getForecastQuestion(token, id)
       .then((item) => {
+        if (!active) return;
         setQuestion(item);
-        setProbability(item.projection?.official_probability_bps || 5000);
+        setProbability(initialForecastProbability(item, user?.id));
         if (item.linked_market_id) {
-          void api.getMarket(token, item.linked_market_id).then(setLinkedMarket).catch(() => setLinkedMarket(null));
-          void api.getPositions(token).then(setPositions).catch(() => setPositions([]));
+          void api.getMarket(token, item.linked_market_id).then((market) => { if (active) setLinkedMarket(market); }).catch(() => { if (active) setLinkedMarket(null); });
+          void api.getPositions(token).then((next) => { if (active) setPositions(next || []); }).catch(() => { if (active) setPositions([]); });
         } else {
           setLinkedMarket(null);
           setPositions([]);
         }
       })
-      .catch((err) => setError(err instanceof ApiError ? err.message : 'Could not load this commitment forecast.'))
-      .finally(() => setIsLoading(false));
-  }, [id, token]);
+      .catch((err) => { if (active) { setQuestion(null); setError(err instanceof ApiError ? err.message : 'Could not load this commitment forecast.'); } })
+      .finally(() => { if (active) setIsLoading(false); });
+    return () => { active = false; };
+  }, [id, token, user?.id]);
 
   async function submitForecast(event: React.FormEvent) {
     event.preventDefault();
-    if (!token) return;
+    if (!token || !question || busy || !isContributor || isForecastClosed(question)) return;
+    setBusy(true);
+    setMessage(null);
     try {
-      const next = await api.submitForecast(token, id, { probability_bps: probability, rationale });
+      const next = await api.submitForecast(token, id, { probability_bps: probability, rationale: rationale.trim() });
       setQuestion(next);
       setRationale('');
       setError(null);
+      setMessage('Forecast revision saved.');
       if (next.linked_market_id) {
-        const nextMarket = await api.getMarket(token, next.linked_market_id);
-        setLinkedMarket(nextMarket);
+        void api.getMarket(token, next.linked_market_id).then(setLinkedMarket).catch(() => setLinkedMarket(null));
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not save this forecast.');
+    } finally {
+      setBusy(false);
     }
   }
 
   async function resolve(outcome: ForecastQuestionOutcome) {
-    if (!token) return;
+    if (!token || !question || !isResolver || busy || question.status === 'resolved' || question.status === 'cancelled') return;
+    if (!validEvidenceUrl(evidenceUrl)) { setError('Enter a valid evidence URL (http or https) before resolving.'); return; }
+    if (!window.confirm(`Record the outcome as ${outcome.replace(/_/g, ' ')}?`)) return;
+    setMessage(null);
+    setBusy(true);
     try {
-      const next = await api.resolveForecastQuestion(token, id, { outcome, evidence_url: 'https://example.com/evidence/roadmap-forecast' });
+      const next = await api.resolveForecastQuestion(token, id, { outcome, evidence_url: evidenceUrl.trim() });
       setQuestion(next);
       setError(null);
+      setMessage('Commitment outcome saved.');
       if (next.linked_market_id) {
-        const nextMarket = await api.getMarket(token, next.linked_market_id);
-        setLinkedMarket(nextMarket);
+        void api.getMarket(token, next.linked_market_id).then(setLinkedMarket).catch(() => setLinkedMarket(null));
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not resolve this commitment.');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -123,18 +145,18 @@ export function ForecastQuestionPage() {
           </div>
           <div className="stat-card">
             <span>Official internal forecast</span>
-            <strong>{formatBpsPercent(question.projection?.official_probability_bps || 0)}</strong>
+            <strong>{forecastProbabilityLabel(question.projection?.official_probability_bps, question.projection?.contributor_count)}</strong>
             <small>Median of the latest active contributor forecasts.</small>
           </div>
           <div className="stat-card">
             <span>Current risk</span>
-            <strong>{formatBpsPercent(question.projection?.current_risk_bps || 0)}</strong>
+            <strong>{forecastProbabilityLabel(question.projection?.current_risk_bps, question.projection?.contributor_count)}</strong>
             <small>Displayed as `1 - official forecast`.</small>
           </div>
           <div className="stat-card">
             <span>Shadow market</span>
             <strong>{question.linked_market_id ? 'Trade enabled' : 'Pending'}</strong>
-            <small>The paired market is available for betting directly on this commitment.</small>
+            <small>Optional point-based market for comparison with the direct forecasts.</small>
           </div>
         </div>
         <div className="row row-wrap">
@@ -146,35 +168,36 @@ export function ForecastQuestionPage() {
       </Card>
 
       {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
+      {message ? <InlineNotice tone="success">{message}</InlineNotice> : null}
 
       <div className="two-column-layout">
-        <div className="stack-md">
-          <InlineNotice tone="neutral">For commitments, the paired market is now the primary participation surface. Trade here to express conviction with points.</InlineNotice>
-          {linkedMarket && user && token ? <TradeTicket market={linkedMarket} token={token} user={user} positions={positions} onTraded={reloadLinkedMarket} /> : <InlineNotice tone="warning">The paired market is still being prepared.</InlineNotice>}
-        </div>
-
         <Card className="stack-md">
           <SectionHeader title="Forecast update" copy="Submit a direct probability and explain why it changed. Revisions are append-only." />
-          {isContributor && question.status === 'open' ? (
+          {isContributor && !isForecastClosed(question) ? (
             <form className="stack-md" onSubmit={submitForecast}>
               <Field label="Probability">
-                <input className="input" type="range" min={0} max={10000} step={100} value={probability} onChange={(event) => setProbability(Number(event.target.value))} />
+                <input className="input" type="range" aria-valuetext={formatBpsPercent(probability)} min={0} max={10000} step={100} value={probability} onChange={(event) => setProbability(Number(event.target.value))} />
               </Field>
               <InlineNotice tone="neutral">Current submission: {formatBpsPercent(probability)}</InlineNotice>
               <Field label="Rationale">
                 <TextArea value={rationale} onChange={(event) => setRationale(event.target.value)} placeholder="What changed? What evidence matters?" />
               </Field>
-              <button className="primary-button" type="submit">Save forecast revision</button>
+              <button className="primary-button" type="submit" disabled={busy}>{busy ? 'Saving...' : 'Save forecast revision'}</button>
             </form>
           ) : (
             <InlineNotice tone="warning">Only selected contributors can update this forecast while it remains open.</InlineNotice>
           )}
         </Card>
 
+        <div className="stack-md">
+          <InlineNotice tone="neutral">Optional: trade points to express conviction. The direct forecast is the official internal estimate.</InlineNotice>
+          {linkedMarket && user && token ? <TradeTicket market={linkedMarket} token={token} user={user} positions={positions} onTraded={reloadLinkedMarket} /> : <InlineNotice tone="warning">The paired market is still being prepared.</InlineNotice>}
+        </div>
+
         <Card className="stack-md">
           <SectionHeader title="Signal comparison" copy="The paired market and any external source stay secondary. The official internal forecast remains the canonical answer." />
           <div className="stack-sm">
-            <div className="activity-row"><span>Official internal forecast</span><strong>{formatBpsPercent(question.projection?.official_probability_bps || 0)}</strong></div>
+            <div className="activity-row"><span>Official internal forecast</span><strong>{forecastProbabilityLabel(question.projection?.official_probability_bps, question.projection?.contributor_count)}</strong></div>
             {linkedMarket ? <div className="activity-row"><span>Paired market YES price</span><strong>{formatBpsPercent(Math.round(linkedMarket.yes_price * 10000))}</strong></div> : null}
             {question.external_signals?.map((item) => (
               <div className="activity-row" key={item.id}><span>{item.source}</span><strong>{formatBpsPercent(item.probability_bps)}</strong></div>
@@ -222,13 +245,16 @@ export function ForecastQuestionPage() {
         </div>
       </Card>
 
-      {isResolver && question.status !== 'resolved' ? (
+      {isResolver && question.status !== 'resolved' && question.status !== 'cancelled' ? (
         <Card>
           <SectionHeader title="Resolve commitment" copy="The resolver records the final outcome with evidence. Scoring and notifications use this final record." />
+          <Field label="Evidence URL" hint="Link to the source that supports this outcome.">
+            <input className="input" type="url" value={evidenceUrl} onChange={(event) => setEvidenceUrl(event.target.value)} placeholder="https://..." required />
+          </Field>
           <div className="row row-wrap">
-            <button className="primary-button" type="button" onClick={() => resolve('delivered')}>Mark delivered</button>
-            <button className="secondary-button" type="button" onClick={() => resolve('not_delivered')}>Mark not delivered</button>
-            <button className="ghost-button" type="button" onClick={() => resolve('cancelled')}>Cancel</button>
+            <button disabled={busy || !validEvidenceUrl(evidenceUrl)} className="primary-button" type="button" onClick={() => resolve('delivered')}>Mark delivered</button>
+            <button disabled={busy || !validEvidenceUrl(evidenceUrl)} className="secondary-button" type="button" onClick={() => resolve('not_delivered')}>Mark not delivered</button>
+            <button disabled={busy || !validEvidenceUrl(evidenceUrl)} className="ghost-button" type="button" onClick={() => resolve('cancelled')}>Cancel</button>
           </div>
         </Card>
       ) : null}

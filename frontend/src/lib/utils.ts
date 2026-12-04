@@ -31,6 +31,26 @@ export const forecastStatuses: Array<{ value: ForecastQuestionStatus; label: str
   { value: 'cancelled', label: 'Cancelled' },
 ];
 
+export function forecastProbabilityLabel(value: number | undefined, contributorCount: number | undefined) {
+  return typeof value === 'number' && contributorCount !== undefined && contributorCount > 0
+    ? formatBpsPercent(value)
+    : 'Not enough forecasts';
+}
+
+export function initialForecastProbability(question: ForecastQuestion, userId?: string) {
+  const ownRevision = question.latest_rationales?.find((revision) => revision.user_id === userId);
+  return ownRevision?.probability_bps ?? (question.projection?.contributor_count ? question.projection.official_probability_bps : 5000);
+}
+
+export function validEvidenceUrl(value: string) {
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === 'https:' || url.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 export function formatPoints(value: number) {
   return `${new Intl.NumberFormat().format(Math.round(value))} pts`;
 }
@@ -144,11 +164,14 @@ export function partitionMarkets(markets: Market[]) {
     .filter((market) => market.status === 'open' && !isClosingSoon(market))
     .sort((a, b) => new Date(a.closes_at).getTime() - new Date(b.closes_at).getTime());
 
+  const closed = markets.filter((market) => market.status === 'closed')
+    .sort((a, b) => new Date(a.closes_at).getTime() - new Date(b.closes_at).getTime());
+
   const resolved = markets
     .filter((market) => market.status === 'resolved' || market.status === 'disputed' || market.status === 'cancelled')
     .sort((a, b) => new Date(b.resolved_at || b.created_at).getTime() - new Date(a.resolved_at || a.created_at).getTime());
 
-  return { closingSoon, open, resolved };
+  return { closingSoon, open, closed, resolved };
 }
 
 export function estimateShares(cost: number, probability: number) {
