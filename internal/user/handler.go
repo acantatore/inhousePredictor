@@ -3,6 +3,8 @@ package user
 import (
 	"encoding/json"
 	"net/http"
+	"net/mail"
+	"strings"
 	"strconv"
 
 	"github.com/naranjax/inhousepredictor/internal/auth"
@@ -12,11 +14,11 @@ import (
 type Handler struct {
 	svc       *Service
 	jwtSecret string
-	secureCookie bool
+	staging bool
 }
 
-func NewHandler(svc *Service, jwtSecret string, secureCookie ...bool) *Handler {
-	return &Handler{svc: svc, jwtSecret: jwtSecret, secureCookie: len(secureCookie) > 0 && secureCookie[0]}
+func NewHandler(svc *Service, jwtSecret string, staging ...bool) *Handler {
+	return &Handler{svc: svc, jwtSecret: jwtSecret, staging: len(staging) > 0 && staging[0]}
 }
 
 func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
@@ -28,6 +30,13 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, httpx.CodeBadRequest, "Bad request.", err))
 		return
+	}
+	if h.staging {
+		address, err := mail.ParseAddress(req.Email)
+		if err != nil || address.Address != req.Email || !strings.HasSuffix(strings.ToLower(address.Address), ".invalid") {
+			httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, httpx.CodeValidation, "Use a fictional email ending in .invalid for private staging.", nil))
+			return
+		}
 	}
 	u, err := h.svc.Register(r.Context(), req.Name, req.Email, req.Password)
 	if err != nil {
@@ -61,7 +70,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.NewError(http.StatusInternalServerError, httpx.CodeInternal, "Internal server error.", err))
 		return
 	}
-	auth.SetTokenCookie(w, token, claims.ExpiresAt.Time, h.secureCookie)
+	auth.SetTokenCookie(w, token, claims.ExpiresAt.Time, h.staging)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
 }
 
